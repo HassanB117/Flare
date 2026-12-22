@@ -1,0 +1,36 @@
+{
+    "name": "FlareCapture",
+    "current_scene": "Capture",
+    "current_program_scene": "Capture",
+    "scene_order": [
+        {
+            "name": "Capture"
+        }
+    ],
+    "sources": [
+        {
+            "name": "Capture",
+            "id": "scene",
+            "versioned_id": "scene",
+            "settings": {
+                "items": [
+                    {
+                        "name": "Display Capture",
+                        "visible": true,
+                        "locked": true
+                    }
+                ]
+            }
+        },
+        {
+            "name": "Display Capture",
+            "id": "monitor_capture",
+            "versioned_id": "monitor_capture",
+            "settings": {
+                "method": 2,
+                "capture_cursor": true,
+                "force_sdr": false
+            }
+        }
+    ]
+}

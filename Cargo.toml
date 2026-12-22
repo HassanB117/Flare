@@ -1,0 +1,37 @@
+[package]
+name = "flare"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-lightweight Windows 11 HDR screen and game capture companion for OBS"
+license = "MIT"
+repository = "https://github.com/HassanB117/Flare"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "6"
+futures-util = "0.3"
+global-hotkey = "0.11"
+obws = "0.15"
+serde = { version = "1", features = ["derive"] }
+tauri-winrt-notification = "0.8"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.28"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

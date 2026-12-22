@@ -1,0 +1,25 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local configuration & runtime artifacts
+config.local.toml
+*.log
+logs/
+
+# Local test captures
+*.mp4
+*.mkv
+*.avif
+*.png
+*.jpg
+
+# Editors & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
+.DS_Store
