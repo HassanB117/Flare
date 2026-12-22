@@ -1,0 +1,835 @@
+//! One-click isolated OBS Studio provisioning (`FlareCapture` profile + scene collection).
+//!
+//! Safety guarantees:
+//! - Never modifies or overwrites any existing user OBS profile or scene collection.
+//! - Only writes inside `%APPDATA%\obs-studio\basic\profiles\<profile>\` and
+//!   `%APPDATA%\obs-studio\basic\scenes\<collection>.json`.
+//! - If `obs-websocket` is already enabled, preserves the user's port & password and syncs them
+//!   into Flare's `config.toml`; otherwise enables local WebSocket v5 with a generated password.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use directories::BaseDirs;
+use serde_json::{Value, json};
+use tracing::info;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+};
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+
+use crate::config::{Config, ObsConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Intel,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecommendedEncoder {
+    pub obs_encoder_id: &'static str,
+    pub display_name: &'static str,
+    pub record_encoder_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedHardware {
+    pub gpu_name: String,
+    #[allow(dead_code)]
+    pub gpu_vendor: GpuVendor,
+    pub encoder: RecommendedEncoder,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub display_hz: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SetupPlan {
+    pub hardware: DetectedHardware,
+    pub obs_exe: PathBuf,
+    pub obs_config_dir: PathBuf,
+    pub profile_name: String,
+    pub collection_name: String,
+    pub output_dir: PathBuf,
+    pub staging_dir: PathBuf,
+    pub replay_buffer_seconds: u32,
+    pub ws_existing_enabled: bool,
+    pub ws_port: u16,
+    pub obs_currently_running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupStatus {
+    Ready,
+    NeedsSetup { missing: Vec<String> },
+}
+
+/// Locates `%APPDATA%\obs-studio`.
+pub fn obs_config_dir() -> Result<PathBuf> {
+    let base = BaseDirs::new().context("unable to resolve Windows %APPDATA% directory")?;
+    Ok(base.config_dir().join("obs-studio"))
+}
+
+/// Attempts to locate `obs64.exe`, preferring the configured path if it exists.
+pub fn locate_obs_executable(configured: &Path) -> PathBuf {
+    if configured.exists() {
+        return configured.to_path_buf();
+    }
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\obs-studio\bin\64bit\obs64.exe"),
+    ];
+    for candidate in candidates {
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    configured.to_path_buf()
+}
+
+/// Checks whether the isolated `FlareCapture` profile, scene collection, and WebSocket config exist.
+pub fn check_setup_status(obs_cfg: &ObsConfig) -> Result<SetupStatus> {
+    let obs_dir = obs_config_dir()?;
+    let mut missing = Vec::new();
+
+    let profile_ini = obs_dir
+        .join("basic")
+        .join("profiles")
+        .join(&obs_cfg.profile)
+        .join("basic.ini");
+    if !profile_ini.exists() {
+        missing.push(format!("OBS profile '{}'", obs_cfg.profile));
+    }
+
+    let scene_json = obs_dir
+        .join("basic")
+        .join("scenes")
+        .join(format!("{}.json", obs_cfg.collection));
+    if !scene_json.exists() {
+        missing.push(format!("OBS scene collection '{}'", obs_cfg.collection));
+    }
+
+    let ws_cfg_path = obs_dir
+        .join("plugin_config")
+        .join("obs-websocket")
+        .join("config.json");
+    let ws_enabled = fs::read_to_string(&ws_cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("server_enabled").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if !ws_enabled {
+        missing.push("OBS WebSocket v5 enabled".to_string());
+    }
+
+    if missing.is_empty() {
+        Ok(SetupStatus::Ready)
+    } else {
+        Ok(SetupStatus::NeedsSetup { missing })
+    }
+}
+
+/// Builds a full auto-detected setup plan for user confirmation.
+pub fn build_setup_plan(cfg: &Config) -> Result<SetupPlan> {
+    let obs_dir = obs_config_dir()?;
+    let (gpu_vendor, gpu_name) = detect_primary_gpu();
+    let encoder = choose_encoder(gpu_vendor, &gpu_name);
+    let (display_width, display_height, display_hz) = detect_primary_display();
+
+    let ws_cfg_path = obs_dir
+        .join("plugin_config")
+        .join("obs-websocket")
+        .join("config.json");
+    let ws_json = fs::read_to_string(&ws_cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let ws_existing_enabled = ws_json
+        .as_ref()
+        .and_then(|v| v.get("server_enabled").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let ws_port = ws_json
+        .as_ref()
+        .and_then(|v| v.get("server_port").and_then(Value::as_u64))
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(cfg.backend.obs.ws_port);
+
+    let staging_dir = cfg.output_dir.join("_staging");
+
+    Ok(SetupPlan {
+        hardware: DetectedHardware {
+            gpu_name,
+            gpu_vendor,
+            encoder,
+            display_width,
+            display_height,
+            display_hz,
+        },
+        obs_exe: locate_obs_executable(&cfg.backend.obs.executable_path),
+        obs_config_dir: obs_dir,
+        profile_name: cfg.backend.obs.profile.clone(),
+        collection_name: cfg.backend.obs.collection.clone(),
+        output_dir: cfg.output_dir.clone(),
+        staging_dir,
+        replay_buffer_seconds: cfg.backend.obs.replay_buffer_seconds,
+        ws_existing_enabled,
+        ws_port,
+        obs_currently_running: is_obs_running(),
+    })
+}
+
+/// Formats a concise, user-friendly confirmation summary for the native 1-click dialog.
+pub fn format_confirmation_message(plan: &SetupPlan) -> String {
+    let ws_line = if plan.ws_existing_enabled {
+        format!(
+            "OBS WebSocket v5: Already enabled on port {} (will reuse existing settings)",
+            plan.ws_port
+        )
+    } else {
+        format!(
+            "OBS WebSocket v5: Will enable locally on 127.0.0.1:{} with a generated password",
+            plan.ws_port
+        )
+    };
+
+    let running_warning = if plan.obs_currently_running {
+        "\n\nWARNING: OBS Studio is currently running. Please close OBS first before clicking Yes so OBS does not overwrite WebSocket settings on exit."
+    } else {
+        ""
+    };
+
+    format!(
+        "Set up FlareCapture in OBS Studio automatically?\n\n\
+         Detected Hardware & Settings:\n\
+         • GPU: {}\n\
+         • Encoder: {} (10-bit HDR, CQP 20, Balanced)\n\
+         • Display: {}x{} @ {} Hz -> 60 fps (P010, Rec. 2100 PQ)\n\
+         • Replay Buffer: {}s in RAM (Fragmented MP4)\n\
+         • Captures Folder: {}\n\
+         • {}\n\n\
+         Safety: Only creates an isolated '{}' profile and scene collection. \
+         Your existing OBS profiles and scenes will NOT be modified.{}\n\n\
+         Click Yes to set up everything automatically.",
+        plan.hardware.gpu_name,
+        plan.hardware.encoder.display_name,
+        plan.hardware.display_width,
+        plan.hardware.display_height,
+        plan.hardware.display_hz,
+        plan.replay_buffer_seconds,
+        plan.output_dir.display(),
+        ws_line,
+        plan.profile_name,
+        running_warning,
+    )
+}
+
+/// Applies the one-click isolated `FlareCapture` setup and syncs Flare's `ObsConfig`.
+pub fn apply_obs_setup(plan: &SetupPlan, obs_cfg: &mut ObsConfig) -> Result<()> {
+    if is_obs_running() && !plan.ws_existing_enabled {
+        bail!(
+            "OBS Studio is currently running. Please close OBS first so Flare can safely enable obs-websocket."
+        );
+    }
+
+    fs::create_dir_all(&plan.output_dir).with_context(|| {
+        format!(
+            "failed to create captures folder {}",
+            plan.output_dir.display()
+        )
+    })?;
+    fs::create_dir_all(&plan.staging_dir).with_context(|| {
+        format!(
+            "failed to create staging folder {}",
+            plan.staging_dir.display()
+        )
+    })?;
+
+    // 1. Write isolated OBS profile (never touches other profiles)
+    let profile_dir = plan
+        .obs_config_dir
+        .join("basic")
+        .join("profiles")
+        .join(&plan.profile_name);
+    fs::create_dir_all(&profile_dir).with_context(|| {
+        format!(
+            "failed to create OBS profile directory {}",
+            profile_dir.display()
+        )
+    })?;
+
+    let basic_ini = render_basic_ini(plan);
+    fs::write(profile_dir.join("basic.ini"), basic_ini)
+        .context("failed to write FlareCapture basic.ini")?;
+    fs::write(
+        profile_dir.join("recordEncoder.json"),
+        &plan.hardware.encoder.record_encoder_json,
+    )
+    .context("failed to write FlareCapture recordEncoder.json")?;
+
+    // 2. Write isolated OBS scene collection (never touches other collections)
+    let scenes_dir = plan.obs_config_dir.join("basic").join("scenes");
+    fs::create_dir_all(&scenes_dir).with_context(|| {
+        format!(
+            "failed to create OBS scenes directory {}",
+            scenes_dir.display()
+        )
+    })?;
+    let scene_json = render_scene_collection_json(&plan.collection_name);
+    fs::write(
+        scenes_dir.join(format!("{}.json", plan.collection_name)),
+        scene_json,
+    )
+    .context("failed to write FlareCapture scene collection JSON")?;
+
+    // 3. Sync or enable local obs-websocket v5 config
+    let ws_dir = plan
+        .obs_config_dir
+        .join("plugin_config")
+        .join("obs-websocket");
+    let ws_cfg_path = ws_dir.join("config.json");
+    let existing_ws = fs::read_to_string(&ws_cfg_path).ok();
+    let generated_pw = generate_ws_password();
+    let (new_ws_json, synced_port, synced_password, changed) =
+        merge_websocket_config(existing_ws.as_deref(), &generated_pw);
+
+    if changed {
+        fs::create_dir_all(&ws_dir).with_context(|| {
+            format!(
+                "failed to create obs-websocket config directory {}",
+                ws_dir.display()
+            )
+        })?;
+        fs::write(&ws_cfg_path, new_ws_json)
+            .context("failed to write obs-websocket config.json")?;
+    }
+
+    // 4. Sync Flare's ObsConfig so Flare connects seamlessly without manual edits
+    obs_cfg.executable_path = plan.obs_exe.clone();
+    obs_cfg.ws_port = synced_port;
+    obs_cfg.ws_password = synced_password;
+
+    info!(
+        profile = %plan.profile_name,
+        encoder = plan.hardware.encoder.obs_encoder_id,
+        resolution = format!("{}x{}", plan.hardware.display_width, plan.hardware.display_height),
+        ws_port = obs_cfg.ws_port,
+        "Applied one-click FlareCapture OBS setup"
+    );
+
+    Ok(())
+}
+
+/// Syncs existing OBS WebSocket port & password into `ObsConfig` if `FlareCapture` was already set up.
+pub fn sync_existing_websocket_credentials(obs_cfg: &mut ObsConfig) {
+    let Ok(obs_dir) = obs_config_dir() else {
+        return;
+    };
+    let ws_cfg_path = obs_dir
+        .join("plugin_config")
+        .join("obs-websocket")
+        .join("config.json");
+    let Ok(raw) = fs::read_to_string(&ws_cfg_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    if val.get("server_enabled").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    if let Some(port) = val
+        .get("server_port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+    {
+        obs_cfg.ws_port = port;
+    }
+    let auth_required = val
+        .get("auth_required")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if auth_required {
+        if let Some(pw) = val
+            .get("server_password")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            obs_cfg.ws_password = Some(pw.to_string());
+        }
+    } else {
+        obs_cfg.ws_password = None;
+    }
+}
+
+/// Selects the optimal 10-bit hardware encoder for the detected GPU.
+pub fn choose_encoder(vendor: GpuVendor, gpu_name: &str) -> RecommendedEncoder {
+    let upper = gpu_name.to_ascii_uppercase();
+    match vendor {
+        GpuVendor::Amd => {
+            let supports_av1 = [
+                "RX 9", "RX 8", "RX 7", "9060", "9070", "7600", "7700", "7800", "7900", "RDNA 4",
+                "RDNA 3",
+            ]
+            .iter()
+            .any(|needle| upper.contains(needle));
+
+            if supports_av1 {
+                RecommendedEncoder {
+                    obs_encoder_id: "av1_texture_amf",
+                    display_name: "AMD HW AV1",
+                    record_encoder_json: serde_json::to_string_pretty(&json!({
+                        "rate_control": "CQP",
+                        "cqp": 20,
+                        "keyint_sec": 2,
+                        "preset": "balanced",
+                        "profile": "main",
+                        "ffmpeg_opts": "EnablePreAnalysis=false EnableVBAQ=false"
+                    }))
+                    .expect("valid json"),
+                }
+            } else {
+                RecommendedEncoder {
+                    obs_encoder_id: "h265_texture_amf",
+                    display_name: "AMD HW H.265 (HEVC)",
+                    record_encoder_json: serde_json::to_string_pretty(&json!({
+                        "rate_control": "CQP",
+                        "cqp": 20,
+                        "keyint_sec": 2,
+                        "preset": "balanced",
+                        "profile": "main10",
+                        "ffmpeg_opts": "EnablePreAnalysis=false EnableVBAQ=false"
+                    }))
+                    .expect("valid json"),
+                }
+            }
+        }
+        GpuVendor::Nvidia => {
+            let supports_av1 = [
+                "RTX 50", "RTX 40", "5090", "5080", "5070", "5060", "4090", "4080", "4070", "4060",
+                "4050",
+            ]
+            .iter()
+            .any(|needle| upper.contains(needle));
+
+            if supports_av1 {
+                RecommendedEncoder {
+                    obs_encoder_id: "jim_av1_nvenc",
+                    display_name: "NVIDIA NVENC AV1",
+                    record_encoder_json: serde_json::to_string_pretty(&json!({
+                        "rate_control": "CQP",
+                        "cqp": 20,
+                        "keyint_sec": 2,
+                        "preset2": "p4",
+                        "lookahead": false,
+                        "psycho_aq": false
+                    }))
+                    .expect("valid json"),
+                }
+            } else {
+                RecommendedEncoder {
+                    obs_encoder_id: "jim_hevc_nvenc",
+                    display_name: "NVIDIA NVENC HEVC",
+                    record_encoder_json: serde_json::to_string_pretty(&json!({
+                        "rate_control": "CQP",
+                        "cqp": 20,
+                        "keyint_sec": 2,
+                        "preset2": "p4",
+                        "profile": "main10",
+                        "lookahead": false,
+                        "psycho_aq": false
+                    }))
+                    .expect("valid json"),
+                }
+            }
+        }
+        GpuVendor::Intel => {
+            let supports_av1 = upper.contains("ARC");
+            if supports_av1 {
+                RecommendedEncoder {
+                    obs_encoder_id: "obs_qsv11_av1",
+                    display_name: "Intel QuickSync AV1",
+                    record_encoder_json: serde_json::to_string_pretty(&json!({
+                        "rate_control": "ICQ",
+                        "icq_quality": 20,
+                        "keyint_sec": 2,
+                        "target_usage": "TU4"
+                    }))
+                    .expect("valid json"),
+                }
+            } else {
+                RecommendedEncoder {
+                    obs_encoder_id: "obs_qsv11_hevc",
+                    display_name: "Intel QuickSync HEVC",
+                    record_encoder_json: serde_json::to_string_pretty(&json!({
+                        "rate_control": "ICQ",
+                        "icq_quality": 20,
+                        "keyint_sec": 2,
+                        "profile": "main10",
+                        "target_usage": "TU4"
+                    }))
+                    .expect("valid json"),
+                }
+            }
+        }
+        GpuVendor::Unknown => RecommendedEncoder {
+            obs_encoder_id: "av1_texture_amf",
+            display_name: "Hardware AV1",
+            record_encoder_json: serde_json::to_string_pretty(&json!({
+                "rate_control": "CQP",
+                "cqp": 20,
+                "keyint_sec": 2,
+                "preset": "balanced"
+            }))
+            .expect("valid json"),
+        },
+    }
+}
+
+pub fn render_basic_ini(plan: &SetupPlan) -> String {
+    // OBS stores forward slashes in RecFilePath inside basic.ini
+    let staging_path = plan.staging_dir.to_string_lossy().replace('\\', "/");
+    let fps = if plan.hardware.display_hz >= 60 {
+        60
+    } else {
+        plan.hardware.display_hz.max(30)
+    };
+
+    format!(
+        "[General]\r\n\
+         Name={profile}\r\n\
+         \r\n\
+         [Video]\r\n\
+         BaseCX={w}\r\n\
+         BaseCY={h}\r\n\
+         OutputCX={w}\r\n\
+         OutputCY={h}\r\n\
+         FPSType=0\r\n\
+         FPSCommon={fps}\r\n\
+         ScaleType=bicubic\r\n\
+         ColorFormat=P010\r\n\
+         ColorSpace=2100PQ\r\n\
+         ColorRange=Partial\r\n\
+         SdrWhiteLevel=300\r\n\
+         HdrNominalPeakLevel=1000\r\n\
+         \r\n\
+         [Output]\r\n\
+         Mode=Advanced\r\n\
+         \r\n\
+         [AdvOut]\r\n\
+         RecType=Standard\r\n\
+         RecFilePath={staging}\r\n\
+         RecEncoder={encoder}\r\n\
+         RecFormat2=fragmented_mp4\r\n\
+         RecTracks=1\r\n\
+         RecSplitFile=false\r\n\
+         RecRB=true\r\n\
+         RecRBTime={rb_sec}\r\n\
+         RecRBSize=1024\r\n\
+         RecRBPrefix=Replay\r\n\
+         RecRBSuffix=\r\n\
+         Rescale=false\r\n\
+         RecRescale=false\r\n\
+         Track1Bitrate=192\r\n\
+         Track1Name=Desktop\r\n\
+         \r\n\
+         [Audio]\r\n\
+         SampleRate=48000\r\n\
+         ChannelSetup=Stereo\r\n\
+         \r\n\
+         [BasicWindow]\r\n\
+         PreviewEnabled=false\r\n",
+        profile = plan.profile_name,
+        w = plan.hardware.display_width,
+        h = plan.hardware.display_height,
+        fps = fps,
+        staging = staging_path,
+        encoder = plan.hardware.encoder.obs_encoder_id,
+        rb_sec = plan.replay_buffer_seconds,
+    )
+}
+
+pub fn render_scene_collection_json(collection_name: &str) -> String {
+    let doc = json!({
+        "DesktopAudioDevice1": {
+            "id": "wasapi_output_capture",
+            "name": "Desktop Audio",
+            "settings": {
+                "device_id": "default"
+            },
+            "versioned_id": "wasapi_output_capture",
+            "volume": 1.0,
+            "muted": false,
+            "mixers": 255
+        },
+        "current_program_scene": "Capture",
+        "current_scene": "Capture",
+        "name": collection_name,
+        "scene_order": [
+            { "name": "Capture" }
+        ],
+        "sources": [
+            {
+                "id": "scene",
+                "name": "Capture",
+                "versioned_id": "scene",
+                "settings": {
+                    "id_counter": 1,
+                    "items": [
+                        {
+                            "name": "Display Capture",
+                            "id": 1,
+                            "visible": true,
+                            "locked": true,
+                            "pos": { "x": 0.0, "y": 0.0 },
+                            "scale": { "x": 1.0, "y": 1.0 }
+                        }
+                    ]
+                }
+            },
+            {
+                "id": "monitor_capture",
+                "name": "Display Capture",
+                "versioned_id": "monitor_capture",
+                "settings": {
+                    "method": 2,
+                    "monitor": 0,
+                    "capture_cursor": true,
+                    "force_sdr": false
+                }
+            }
+        ]
+    });
+    serde_json::to_string_pretty(&doc).expect("valid scene collection json")
+}
+
+/// Preserves user's existing enabled `obs-websocket` settings, or enables local WebSocket v5 safely.
+/// Returns `(json_body, port, optional_password, file_changed)`.
+pub fn merge_websocket_config(
+    existing_raw: Option<&str>,
+    generated_password: &str,
+) -> (String, u16, Option<String>, bool) {
+    if let Some(raw) = existing_raw
+        && let Ok(mut val) = serde_json::from_str::<Value>(raw)
+    {
+        let already_enabled = val
+            .get("server_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let port = val
+            .get("server_port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(4455);
+
+        if already_enabled {
+            let auth_required = val
+                .get("auth_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let password = if auth_required {
+                val.get("server_password")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            };
+            return (raw.to_string(), port, password, false);
+        }
+
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("server_enabled".to_string(), json!(true));
+            obj.entry("server_port".to_string()).or_insert(json!(4455));
+            obj.insert("auth_required".to_string(), json!(true));
+            let pw = obj
+                .get("server_password")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    obj.insert("server_password".to_string(), json!(generated_password));
+                    generated_password.to_string()
+                });
+            let out = serde_json::to_string_pretty(&val).expect("valid ws json");
+            return (out, port, Some(pw), true);
+        }
+    }
+
+    let fresh = json!({
+        "alerts_enabled": false,
+        "auth_required": true,
+        "first_load": false,
+        "server_enabled": true,
+        "server_password": generated_password,
+        "server_port": 4455
+    });
+    (
+        serde_json::to_string_pretty(&fresh).expect("valid ws json"),
+        4455,
+        Some(generated_password.to_string()),
+        true,
+    )
+}
+
+/// Detects the primary discrete GPU via DXGI (prefers highest dedicated VRAM, skips software adapters).
+fn detect_primary_gpu() -> (GpuVendor, String) {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return (GpuVendor::Unknown, "Unknown GPU".to_string());
+        };
+
+        let mut best: Option<(usize, GpuVendor, String)> = None;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            let Ok(desc): Result<DXGI_ADAPTER_DESC1, _> = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len])
+                .trim()
+                .to_string();
+            let vendor = match desc.VendorId {
+                0x1002 => GpuVendor::Amd,
+                0x10DE => GpuVendor::Nvidia,
+                0x8086 => GpuVendor::Intel,
+                _ => GpuVendor::Unknown,
+            };
+            let vram = desc.DedicatedVideoMemory;
+            if best.as_ref().is_none_or(|(best_vram, _, _)| vram > *best_vram) {
+                best = Some((vram, vendor, name));
+            }
+        }
+
+        best.map(|(_, v, n)| (v, n))
+            .unwrap_or((GpuVendor::Unknown, "Unknown GPU".to_string()))
+    }
+}
+
+/// Detects the primary monitor's native physical resolution & refresh rate (DPI-unscaled).
+fn detect_primary_display() -> (u32, u32, u32) {
+    unsafe {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+            && dm.dmPelsWidth > 0
+            && dm.dmPelsHeight > 0
+        {
+            let hz = if dm.dmDisplayFrequency > 0 {
+                dm.dmDisplayFrequency
+            } else {
+                60
+            };
+            return (dm.dmPelsWidth, dm.dmPelsHeight, hz);
+        }
+    }
+    (1920, 1080, 60)
+}
+
+/// Returns true if `obs64.exe` is currently running.
+pub fn is_obs_running() -> bool {
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("obs64.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        found
+    }
+}
+
+fn generate_ws_password() -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    let mut raw = [0u8; 24];
+    unsafe {
+        let _ = BCryptGenRandom(None, &mut raw, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    }
+    raw.iter()
+        .map(|&b| CHARSET[(b as usize) % CHARSET.len()] as char)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_amd_av1_for_rx_9060_xt() {
+        let enc = choose_encoder(GpuVendor::Amd, "AMD Radeon RX 9060 XT");
+        assert_eq!(enc.obs_encoder_id, "av1_texture_amf");
+        assert!(enc.record_encoder_json.contains("\"CQP\""));
+    }
+
+    #[test]
+    fn picks_nvidia_av1_for_rtx_4080_and_hevc_for_rtx_3080() {
+        assert_eq!(
+            choose_encoder(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4080").obs_encoder_id,
+            "jim_av1_nvenc"
+        );
+        assert_eq!(
+            choose_encoder(GpuVendor::Nvidia, "NVIDIA GeForce RTX 3080").obs_encoder_id,
+            "jim_hevc_nvenc"
+        );
+    }
+
+    #[test]
+    fn merge_websocket_preserves_existing_enabled_config() {
+        let existing = r#"{
+            "server_enabled": true,
+            "server_port": 4466,
+            "auth_required": true,
+            "server_password": "keep-my-password"
+        }"#;
+        let (_, port, pw, changed) = merge_websocket_config(Some(existing), "unused");
+        assert!(!changed);
+        assert_eq!(port, 4466);
+        assert_eq!(pw.as_deref(), Some("keep-my-password"));
+    }
+
+    #[test]
+    fn merge_websocket_enables_when_disabled_or_missing() {
+        let (json_str, port, pw, changed) = merge_websocket_config(None, "gen-pass-123");
+        assert!(changed);
+        assert_eq!(port, 4455);
+        assert_eq!(pw.as_deref(), Some("gen-pass-123"));
+        assert!(json_str.contains("\"server_enabled\": true"));
+    }
+}

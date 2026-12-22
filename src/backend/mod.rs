@@ -1,5 +1,6 @@
 pub mod native_still;
 pub mod obs;
+pub mod obs_setup;
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +9,6 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum BackendStatus {
     Disconnected,
     Connecting,
@@ -19,7 +19,6 @@ pub enum BackendStatus {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum BackendEvent {
     StatusChanged(BackendStatus),
     ReplaySaved { path: PathBuf },
@@ -28,7 +27,6 @@ pub enum BackendEvent {
 }
 
 #[derive(Debug, Error)]
-#[allow(dead_code)]
 pub enum BackendError {
     #[error("capture backend is not connected")]
     NotConnected,
@@ -39,12 +37,12 @@ pub enum BackendError {
     #[error("backend communication error: {0}")]
     Communication(String),
     #[error("unsupported operation: {0}")]
+    #[allow(dead_code)]
     Unsupported(String),
 }
 
 /// Clean boundary isolating capture-engine specifics from `core/` and `ui/`.
 #[async_trait]
-#[allow(dead_code)]
 pub trait CaptureBackend: Send + Sync {
     async fn start(&mut self) -> Result<(), BackendError>;
     async fn stop(&mut self) -> Result<(), BackendError>;

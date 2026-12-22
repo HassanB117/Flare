@@ -36,9 +36,25 @@ By default, captures are saved under your Windows **Videos** folder (`%USERPROFI
 
 Change `output_dir` anytime in `%APPDATA%\Flare\config.toml`.
 
-## OBS Profile Setup
+## OBS Profile Setup (One-Click Auto-Setup)
 
-See [obs_blueprint/README.md](obs_blueprint/README.md) for the exact `FlareCapture` 10-bit HDR profile & scene collection blueprint (tailored for AMD RX 9060 XT 16GB hardware **10-bit AV1 / HEVC** via AMF, with notes for NVIDIA & Intel GPUs).
+On first launch (or anytime via the tray menu → **Setup / Reset OBS Profile...**), Flare automatically:
+- Detects your GPU (e.g., **AMD RX 9060 XT** → 10-bit `AMD HW AV1`, CQP 20, Balanced; also supports NVIDIA NVENC AV1/HEVC and Intel Arc QSV).
+- Detects your primary monitor's native physical resolution (`P010`, `Rec. 2100 PQ`, Fragmented MP4, 30s RAM Replay Buffer, preview disabled).
+- Shows a native Windows 1-click confirmation dialog and creates **only** an isolated `FlareCapture` profile and scene collection without touching your existing OBS profiles or scenes.
+- Reuses your existing `obs-websocket` v5 settings if already enabled, or enables local WebSocket v5 (`127.0.0.1:4455`) with a generated password synced into `config.toml`.
+
+Manual reference templates and settings are also documented in [obs_blueprint/README.md](obs_blueprint/README.md).
+
+## Default Hotkeys
+
+Configurable in `%APPDATA%\Flare\config.toml` (apply changes anytime with **Reload Config** in the tray menu):
+
+| Action | Default Hotkey |
+| --- | --- |
+| Save Last 30s Replay | `Ctrl+Shift+F10` |
+| Start / Stop Recording | `Ctrl+Shift+F9` |
+| Take Screenshot | `Ctrl+Shift+F11` |
 
 ## Development
 
