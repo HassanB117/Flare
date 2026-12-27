@@ -767,13 +767,9 @@ impl FlareDashboardApp {
                         }
                     }
                 }
-                if !query.is_empty()
-                    && !item.file_name.to_ascii_lowercase().contains(&query)
-                    && !item.game_name.to_ascii_lowercase().contains(&query)
-                {
-                    return false;
-                }
-                true
+                query.is_empty()
+                    || item.file_name.to_ascii_lowercase().contains(&query)
+                    || item.game_name.to_ascii_lowercase().contains(&query)
             })
             .cloned()
             .collect();
