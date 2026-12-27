@@ -4,10 +4,10 @@ An ultra-lightweight **Rust** screen and game capture companion for **Windows 11
 
 ## Goals
 
-- **High resolution, small files:** 10-bit hardware AV1 / HEVC video (`CQP`, Fragmented MP4) and 10-bit HDR AVIF stills (Phase 2).
-- **True HDR accuracy:** `P010` + `Rec. 2100 (PQ)` ST.2084 video pipeline and native scRGB → BT.2020 PQ AVIF stills without SDR clipping.
+- **High resolution, small files:** 10-bit hardware AV1 / HEVC video (`CQP`, Fragmented MP4) and native 10-bit HDR AVIF stills.
+- **True HDR accuracy:** `P010` + `Rec. 2100 (PQ)` ST.2084 video pipeline and native scRGB → 10-bit BT.2020 PQ AVIF stills without SDR clipping.
 - **Instant 30-second replay buffer** plus on-demand video recording and screenshots.
-- **Ultra-light footprint:** Pure native Win32 tray app (~5–15 MB RAM, ~0% idle CPU). No Electron, Tauri, WebView2, or background polling loops.
+- **Ultra-light footprint:** Pure native Win32 tray app (~5–15 MB RAM, ~0% idle CPU) with an on-demand pure-Rust `egui` Dashboard (left-click tray icon to open; closing exits the UI process so Windows reclaims 100% of GPU/UI memory). No Electron, Tauri, WebView2, or background polling loops.
 - **Zero-touch OBS isolation:** Runs OBS with a dedicated `FlareCapture` profile and scene collection—never touches your existing OBS profiles.
 
 ## Architecture
@@ -21,7 +21,7 @@ src/
 └── backend/
     ├── mod.rs         # Clean CaptureBackend trait boundary (no OBS leakage into core/ui)
     ├── obs.rs         # All OBS-specific code (launch flags, obs-websocket v5, events)
-    └── native_still.rs # (Phase 2) Windows Graphics Capture -> 10-bit HDR AVIF encoder
+    └── native_still/  # Native Windows Graphics Capture -> 10-bit HDR PQ / SDR AVIF encoder
 ```
 
 ## Captures Layout
@@ -56,6 +56,24 @@ Configurable in `%APPDATA%\Flare\config.toml` (apply changes anytime with **Relo
 | Start / Stop Recording | `Ctrl+Shift+F9` |
 | Take Screenshot | `Ctrl+Shift+F11` |
 
+## Native HDR AVIF Screenshots
+
+Pressing `Ctrl+Shift+F11` (or **Take Screenshot** in the tray menu) runs Flare's zero-idle-overhead native capture pipeline — even if OBS is paused or disconnected:
+
+1. Queries the foreground window's monitor HDR/SDR state via Win32 DisplayConfig (distinguishing true HDR from Windows 11 SDR Auto Color Management).
+2. Captures a single `R16G16B16A16_FLOAT` scRGB frame (HDR) or `B8G8R8A8_UNORM` sRGB frame (SDR) via Windows Graphics Capture (`CreateFreeThreaded`), then immediately releases all GPU resources.
+3. Converts scRGB → linear BT.2020 (preserving wide-gamut negative scRGB values) → SMPTE ST.2084 PQ → full-range 10-bit BT.2020 NCL YCbCr on a background worker thread.
+4. Encodes a spec-compliant `.avif` with explicit CICP `colr` (`nclx`) metadata (`primaries=9, transfer=16, matrix=9, full_range` for HDR; `primaries=1, transfer=13, matrix=1, full_range` for SDR).
+
+Tune `[screenshots]` in `%APPDATA%\Flare\config.toml` (`quality`, `speed`, `chroma_subsampling = "420" | "444"`, `capture_cursor`, `native_hdr_avif`, `fallback_to_backend`).
+
+## Idle Modes & Display HDR Awareness
+
+- **Always Ready (default):** Keeps headless OBS minimized with the 30-second replay buffer active whenever Flare is running.
+- **On-Demand:** Runs only Flare's lightweight native Win32 tray app (~5–15 MB RAM, 0% capture engine overhead). Uses Win32 `EVENT_SYSTEM_FOREGROUND` (zero background polling) to automatically wake OBS when a fullscreen game (or any exe listed in `on_demand.extra_game_exes`) comes to the foreground, and returns to standby after `on_demand.standby_timeout_secs` (default `180`s) of desktop idle. Native HDR/SDR AVIF screenshots stay instant even in standby.
+- **Automatic SDR/HDR Sync:** Before launching OBS, Flare automatically syncs only the isolated `FlareCapture` profile between `P010` / `2100PQ` (Windows HDR ON) and `NV12` / `709` (Windows HDR OFF), shows live display HDR/SDR status in the tray via `WM_DISPLAYCHANGE`, and notifies if HDR is toggled mid-session.
+- **Reconnect Resilience & Polish:** Exponential backoff WebSocket reconnection (`1s → 2s → 4s → 8s → 15s`, up to 6 attempts) on unexpected OBS disconnects, single-instance mutex guard, and one-click **Start with Windows** (`HKCU\...\Run`) in the tray menu.
+
 ## Development
 
 ```powershell
@@ -66,7 +84,7 @@ cargo build --release
 
 ## Roadmap
 
-- **Phase 0:** Setup, clean Rust scaffold, GitHub CI, and `FlareCapture` OBS blueprint.
-- **Phase 1:** OBS-backed MVP (`ObsBackend`, global hotkeys, foreground game detection, auto-organizer, tray menu & notifications).
-- **Phase 2:** Native true-HDR 10-bit AVIF screenshots via Windows Graphics Capture (`R16G16B16A16_FLOAT` → BT.2020 PQ).
-- **Phase 3:** Idle modes (*Always Ready* / *On-Demand*), automatic SDR/HDR display awareness, reconnect resilience, and release polish.
+- **Phase 0 (Done):** Setup, clean Rust scaffold, GitHub CI, and `FlareCapture` OBS blueprint.
+- **Phase 1 (Done):** OBS-backed MVP (`ObsBackend`, global hotkeys, foreground game detection, auto-organizer, tray menu & notifications).
+- **Phase 2 (Done):** Native true-HDR 10-bit AVIF screenshots via Windows Graphics Capture (`R16G16B16A16_FLOAT` → BT.2020 PQ).
+- **Phase 3 (Done):** Idle modes (*Always Ready* / *On-Demand*), automatic SDR/HDR display awareness & profile sync, WebSocket reconnect resilience, single-instance guard, and Start with Windows polish.

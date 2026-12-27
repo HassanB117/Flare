@@ -5,13 +5,19 @@ pub mod obs_setup;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackendStatus {
+    Standby,
     Disconnected,
     Connecting,
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+    },
     Ready {
         replay_active: bool,
         recording_active: bool,
@@ -21,8 +27,14 @@ pub enum BackendStatus {
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     StatusChanged(BackendStatus),
-    ReplaySaved { path: PathBuf },
-    RecordingStopped { path: PathBuf },
+    /// Emitted when an active backend connection drops unexpectedly (not from `stop()`).
+    ConnectionLost,
+    ReplaySaved {
+        path: PathBuf,
+    },
+    RecordingStopped {
+        path: PathBuf,
+    },
     Error(String),
 }
 
@@ -55,6 +67,12 @@ pub trait CaptureBackend: Send + Sync {
     async fn stop_recording(&mut self) -> Result<(), BackendError>;
 
     async fn take_screenshot(&mut self, target_path: &Path) -> Result<PathBuf, BackendError>;
+
+    /// Optional advisory message if the live display HDR/SDR state differs from the running
+    /// capture backend's active color space.
+    fn display_color_mismatch_hint(&self, _display_hdr: bool) -> Option<String> {
+        None
+    }
 
     fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent>;
 }

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,7 +13,10 @@ use tokio::sync::{RwLock, broadcast};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::backend::obs_setup::{is_obs_running, locate_obs_executable};
+use crate::backend::native_still::display::query_primary_display_summary;
+use crate::backend::obs_setup::{
+    is_obs_running, locate_obs_executable, sync_flare_profile_color_mode,
+};
 use crate::backend::{BackendError, BackendEvent, BackendStatus, CaptureBackend};
 use crate::config::ObsConfig;
 
@@ -25,6 +29,8 @@ pub struct ObsBackend {
     event_task: Option<JoinHandle<()>>,
     events_tx: broadcast::Sender<BackendEvent>,
     status: Arc<RwLock<BackendStatus>>,
+    intentional_stop: Arc<AtomicBool>,
+    launched_with_hdr: Option<bool>,
 }
 
 impl ObsBackend {
@@ -37,6 +43,8 @@ impl ObsBackend {
             event_task: None,
             events_tx,
             status: Arc::new(RwLock::new(BackendStatus::Disconnected)),
+            intentional_stop: Arc::new(AtomicBool::new(false)),
+            launched_with_hdr: None,
         }
     }
 
@@ -81,6 +89,19 @@ impl ObsBackend {
         let work_dir = exe
             .parent()
             .ok_or_else(|| BackendError::LaunchFailed("invalid OBS executable path".to_string()))?;
+
+        if self.config.auto_match_display_hdr {
+            let display = query_primary_display_summary();
+            match sync_flare_profile_color_mode(&self.config.profile, display.hdr_enabled) {
+                Ok(_) => {
+                    self.launched_with_hdr = Some(display.hdr_enabled);
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to sync FlareCapture HDR/SDR profile before launch");
+                }
+            }
+        }
+
         let args = self.build_launch_args();
 
         info!(exe = %exe.display(), args = ?args, "Launching headless OBS Studio");
@@ -106,6 +127,7 @@ impl ObsBackend {
 
         let events_tx = self.events_tx.clone();
         let status_lock = self.status.clone();
+        let intentional_stop = self.intentional_stop.clone();
 
         let handle = tokio::spawn(async move {
             let events = match client.events() {
@@ -168,9 +190,11 @@ impl ObsBackend {
                     Event::ExitStarted => {
                         info!("OBS Studio exit started");
                         *status_lock.write().await = BackendStatus::Disconnected;
-                        let _ = events_tx.send(BackendEvent::StatusChanged(
-                            BackendStatus::Disconnected,
-                        ));
+                        let _ = events_tx
+                            .send(BackendEvent::StatusChanged(BackendStatus::Disconnected));
+                        if !intentional_stop.load(Ordering::SeqCst) {
+                            let _ = events_tx.send(BackendEvent::ConnectionLost);
+                        }
                         break;
                     }
                     other => {
@@ -185,6 +209,9 @@ impl ObsBackend {
                 *guard = BackendStatus::Disconnected;
                 drop(guard);
                 let _ = events_tx.send(BackendEvent::StatusChanged(BackendStatus::Disconnected));
+                if !intentional_stop.load(Ordering::SeqCst) {
+                    let _ = events_tx.send(BackendEvent::ConnectionLost);
+                }
             }
         });
 
@@ -195,6 +222,7 @@ impl ObsBackend {
 #[async_trait]
 impl CaptureBackend for ObsBackend {
     async fn start(&mut self) -> Result<(), BackendError> {
+        self.intentional_stop.store(false, Ordering::SeqCst);
         self.set_status(BackendStatus::Connecting).await;
 
         // 1. Try attaching to an already-running OBS instance first
@@ -286,6 +314,8 @@ impl CaptureBackend for ObsBackend {
     }
 
     async fn stop(&mut self) -> Result<(), BackendError> {
+        self.intentional_stop.store(true, Ordering::SeqCst);
+        self.launched_with_hdr = None;
         if let Some(client) = self.client.take() {
             if let Ok(rec) = client.recording().status().await
                 && rec.active
@@ -394,6 +424,29 @@ impl CaptureBackend for ObsBackend {
             .map_err(|e| BackendError::Communication(e.to_string()))?;
 
         Ok(target_path.to_path_buf())
+    }
+
+    fn display_color_mismatch_hint(&self, display_hdr: bool) -> Option<String> {
+        if !self.config.auto_match_display_hdr {
+            return None;
+        }
+        let obs_hdr = self.launched_with_hdr?;
+        if obs_hdr == display_hdr {
+            return None;
+        }
+        if display_hdr {
+            Some(
+                "Windows HDR turned ON while OBS is running in SDR (Rec. 709). \
+                 Restart Flare or cycle Standby to switch OBS to 10-bit Rec. 2100 PQ."
+                    .to_string(),
+            )
+        } else {
+            Some(
+                "Windows HDR turned OFF while OBS is running in HDR (Rec. 2100 PQ). \
+                 Restart Flare or cycle Standby to switch OBS to SDR (Rec. 709)."
+                    .to_string(),
+            )
+        }
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent> {

@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod backend;
 mod config;
@@ -6,7 +6,7 @@ mod core;
 mod ui;
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock, mpsc as std_mpsc};
+use std::sync::{Arc, OnceLock, RwLock, mpsc as std_mpsc};
 
 use anyhow::{Context, Result};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
@@ -14,25 +14,152 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tray_icon::menu::MenuEvent;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostQuitMessage, PostThreadMessageW, TranslateMessage,
-    WM_APP,
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    WPARAM,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
+    GetMessageW, MSG, PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
+    WNDCLASSW, WS_OVERLAPPED,
+};
+use windows::core::{PCWSTR, w};
 
+use crate::backend::native_still::display::query_primary_display_summary;
 use crate::backend::obs::ObsBackend;
 use crate::backend::obs_setup::{
     self, SetupStatus, apply_obs_setup, build_setup_plan, check_setup_status,
     format_confirmation_message, sync_existing_websocket_credentials,
 };
 use crate::config::Config;
+use crate::core::autostart;
 use crate::core::hotkeys::HotkeyRegistry;
 use crate::core::{CoreController, FlareAction, UiCommand};
 use crate::ui::dialog;
 use crate::ui::tray::TrayController;
 
 const WM_APP_UI_WAKE: u32 = WM_APP + 1;
+
+static SYSTEM_ACTION_TX: OnceLock<mpsc::UnboundedSender<FlareAction>> = OnceLock::new();
+
+struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        let mutex = unsafe {
+            CreateMutexW(
+                None,
+                false,
+                w!("Local\\FlareCaptureCompanionSingleInstance"),
+            )
+        }
+        .ok()?;
+
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let _ = unsafe { CloseHandle(mutex) };
+            return None;
+        }
+        Some(Self(mutex))
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct WinEventHookGuard(HWINEVENTHOOK);
+
+impl Drop for WinEventHookGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { UnhookWinEvent(self.0) };
+        }
+    }
+}
+
+struct HiddenEventWindow(HWND);
+
+impl HiddenEventWindow {
+    fn create() -> Option<Self> {
+        unsafe {
+            let hmodule = GetModuleHandleW(None).ok()?;
+            let hinstance = HINSTANCE(hmodule.0);
+            let class_name = w!("FlareHiddenEventWindow");
+
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(event_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class_name,
+                PCWSTR::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+            .ok()?;
+
+            Some(Self(hwnd))
+        }
+    }
+}
+
+impl Drop for HiddenEventWindow {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+}
+
+unsafe extern "system" fn event_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DISPLAYCHANGE
+        && let Some(tx) = SYSTEM_ACTION_TX.get()
+    {
+        let _ = tx.send(FlareAction::DisplayConfigChanged);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe extern "system" fn foreground_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND
+        && !hwnd.0.is_null()
+        && let Some(tx) = SYSTEM_ACTION_TX.get()
+    {
+        let _ = tx.send(FlareAction::ForegroundWindowChanged(hwnd.0 as isize));
+    }
+}
 
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("flare=info"));
@@ -52,10 +179,10 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
                 let prev_port = cfg.backend.obs.ws_port;
                 let prev_pw = cfg.backend.obs.ws_password.clone();
                 sync_existing_websocket_credentials(&mut cfg.backend.obs);
-                if cfg.backend.obs.ws_port != prev_port || cfg.backend.obs.ws_password != prev_pw {
-                    if let Ok(path) = Config::config_path() {
-                        let _ = cfg.save_to(&path);
-                    }
+                if (cfg.backend.obs.ws_port != prev_port || cfg.backend.obs.ws_password != prev_pw)
+                    && let Ok(path) = Config::config_path()
+                {
+                    let _ = cfg.save_to(&path);
                 }
                 false
             }
@@ -104,9 +231,9 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
                     &format!(
                         "Isolated '{}' profile & scene collection are ready!\n\n\
                          Encoder: {} (10-bit HDR, CQP 20)\n\
-                         Resolution: {}x{} (P010, Rec. 2100 PQ)\n\
+                         Resolution: {}x{} (auto-synced to HDR/SDR on launch)\n\
                          Captures Folder: {}\n\n\
-                         If OBS is already running, restart Flare or reconnect from the tray menu.",
+                         If OBS is already running, restart Flare or cycle Standby from the tray menu.",
                         plan.profile_name,
                         plan.hardware.encoder.display_name,
                         plan.hardware.display_width,
@@ -124,13 +251,25 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
 }
 
 fn main() -> Result<()> {
+    // Dedicated on-demand Dashboard UI child process (`flare.exe --dashboard`).
+    // Closing the window exits this child completely so Windows reclaims 100% of GPU/UI memory.
+    if std::env::args().any(|arg| arg == "--dashboard") {
+        return ui::dashboard::run_dashboard_process();
+    }
+
     init_logging();
+
+    let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
+        dialog::show_info("Flare", "Flare is already running in your system tray.");
+        return Ok(());
+    };
 
     let mut cfg = Config::load_or_create()?;
     run_one_click_obs_setup(&mut cfg, false);
 
     info!(
         output_dir = %cfg.output_dir.display(),
+        idle_mode = ?cfg.idle_mode,
         obs_profile = %cfg.backend.obs.profile,
         obs_collection = %cfg.backend.obs.collection,
         "Starting Flare"
@@ -138,22 +277,65 @@ fn main() -> Result<()> {
 
     let main_thread_id = unsafe { GetCurrentThreadId() };
     let (action_tx, action_rx) = mpsc::unbounded_channel::<FlareAction>();
+    let _ = SYSTEM_ACTION_TX.set(action_tx.clone());
     let (ui_tx, ui_rx) = std_mpsc::channel::<UiCommand>();
 
+    let initial_display = query_primary_display_summary();
+    let autostart_enabled = autostart::is_enabled();
+
     // Native Win32 system tray + dynamic hotkey registry (zero background polling)
-    let mut tray = TrayController::new(cfg.hotkeys.clone(), cfg.backend.obs.replay_buffer_seconds)?;
+    let mut tray = TrayController::new(
+        cfg.hotkeys.clone(),
+        cfg.backend.obs.replay_buffer_seconds,
+        cfg.idle_mode,
+        &initial_display,
+        autostart_enabled,
+    )?;
     let menu_map = Arc::new(tray.menu_actions());
     let hotkey_map = Arc::new(RwLock::new(HashMap::<u32, FlareAction>::new()));
     let mut hotkey_registry = HotkeyRegistry::new(hotkey_map.clone())?;
     hotkey_registry.apply_config(&cfg.hotkeys)?;
 
+    // Hidden top-level window for WM_DISPLAYCHANGE + WinEvent hook for EVENT_SYSTEM_FOREGROUND
+    let _event_window = HiddenEventWindow::create();
+    let _fg_hook = WinEventHookGuard(unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    });
+
     // Push callbacks invoked directly by Win32 DispatchMessageW (zero polling!)
+    {
+        let tx = action_tx.clone();
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            let open = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            );
+            if open {
+                let _ = tx.send(FlareAction::OpenDashboard);
+            }
+        }));
+    }
     {
         let tx = action_tx.clone();
         let map = menu_map.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-            if let Some(&action) = map.get(event.id()) {
-                let _ = tx.send(action);
+            if let Some(action) = map.get(event.id()) {
+                let _ = tx.send(action.clone());
             }
         })));
     }
@@ -163,9 +345,9 @@ fn main() -> Result<()> {
         GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
             if event.state == HotKeyState::Pressed
                 && let Ok(guard) = map.read()
-                && let Some(&action) = guard.get(&event.id)
+                && let Some(action) = guard.get(&event.id)
             {
-                let _ = tx.send(action);
+                let _ = tx.send(action.clone());
             }
         }));
     }
@@ -184,6 +366,7 @@ fn main() -> Result<()> {
 
     // Dedicated lightweight Tokio runtime (2 worker threads) for CoreController + ObsBackend
     let controller_cfg = cfg.clone();
+    let controller_action_tx = action_tx.clone();
     let backend_thread = std::thread::Builder::new()
         .name("flare-runtime".to_string())
         .spawn(move || {
@@ -195,7 +378,8 @@ fn main() -> Result<()> {
 
             rt.block_on(async move {
                 let backend = Box::new(ObsBackend::new(controller_cfg.backend.obs.clone()));
-                let controller = CoreController::new(controller_cfg, backend, ui_dispatch);
+                let controller =
+                    CoreController::new(controller_cfg, backend, ui_dispatch, controller_action_tx);
                 controller.run(action_rx).await;
             });
         })
@@ -210,6 +394,15 @@ fn main() -> Result<()> {
                     match cmd {
                         UiCommand::UpdateStatus(status) => {
                             tray.update_status(&status);
+                        }
+                        UiCommand::UpdateDisplay(display) => {
+                            tray.update_display(&display);
+                        }
+                        UiCommand::UpdateIdleMode(mode) => {
+                            tray.update_idle_mode(mode);
+                        }
+                        UiCommand::UpdateAutoStart(enabled) => {
+                            tray.update_autostart(enabled);
                         }
                         UiCommand::UpdateHotkeys(new_hotkeys) => {
                             if let Err(err) = hotkey_registry.apply_config(&new_hotkeys) {

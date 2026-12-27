@@ -1,0 +1,277 @@
+//! Pure-Rust 10-bit HDR (BT.2020 PQ ST.2084) and 8-bit SDR (BT.709 sRGB) AVIF encoder
+//! powered by `rav1e` + `avif-serialize` (zero NASM/C toolchain dependencies).
+
+use anyhow::{Context, Result, bail};
+use avif_serialize::{Aviffy, constants as avif_c};
+use rav1e::color::{
+    ChromaSamplePosition, ChromaSampling, ColorDescription, ColorPrimaries, MatrixCoefficients,
+    PixelRange, TransferCharacteristics,
+};
+use rav1e::config::{Config as Rav1eConfig, EncoderConfig, SpeedSettings};
+use rav1e::data::Frame;
+use rav1e::prelude::{EncoderStatus, Pixel};
+
+use crate::backend::native_still::color::{YuvPlanar8, YuvPlanar10};
+use crate::config::{ChromaSubsampling, ScreenshotConfig};
+
+/// Maps user-facing visual quality `1..=100` to `rav1e`'s quantizer `1..=255` (lower = higher quality).
+pub fn quality_to_quantizer(quality: u8) -> usize {
+    let q = quality.clamp(1, 100) as f32;
+    (((100.0 - q) * 2.55).round() as usize).clamp(1, 255)
+}
+
+fn to_rav1e_subsampling(sub: ChromaSubsampling) -> ChromaSampling {
+    match sub {
+        ChromaSubsampling::Cs420 => ChromaSampling::Cs420,
+        ChromaSubsampling::Cs444 => ChromaSampling::Cs444,
+    }
+}
+
+fn recommended_tile_count(width: usize, height: usize, threads: usize) -> usize {
+    let megapixels = (width * height) as f64 / 1_000_000.0;
+    let target = if megapixels >= 6.0 {
+        // 4K+
+        16
+    } else if megapixels >= 2.0 {
+        // 1080p / 1440p
+        8
+    } else if megapixels >= 0.25 {
+        4
+    } else {
+        1
+    };
+    target.min(threads.max(1))
+}
+
+fn build_encoder_config(
+    width: usize,
+    height: usize,
+    bit_depth: usize,
+    subsampling: ChromaSubsampling,
+    color_description: ColorDescription,
+    cfg: &ScreenshotConfig,
+    threads: usize,
+) -> EncoderConfig {
+    let quantizer = quality_to_quantizer(cfg.quality);
+    let speed = cfg.speed.clamp(1, 10);
+
+    let mut enc = EncoderConfig::with_speed_preset(speed);
+    enc.width = width;
+    enc.height = height;
+    enc.bit_depth = bit_depth;
+    enc.chroma_sampling = to_rav1e_subsampling(subsampling);
+    enc.chroma_sample_position = ChromaSamplePosition::Unknown;
+    enc.pixel_range = PixelRange::Full;
+    enc.color_description = Some(color_description);
+    enc.still_picture = true;
+    enc.low_latency = true;
+    enc.quantizer = quantizer;
+    enc.min_quantizer = quantizer.saturating_sub(10) as u8;
+    enc.tiles = recommended_tile_count(width, height, threads);
+    enc.speed_settings = SpeedSettings::from_preset(speed);
+    enc
+}
+
+fn copy_plane<T: Pixel>(
+    frame: &mut Frame<T>,
+    plane_idx: usize,
+    src: &[T],
+    width: usize,
+    height: usize,
+) {
+    let plane = &mut frame.planes[plane_idx];
+    for (row_idx, dst_row) in plane.rows_iter_mut().take(height).enumerate() {
+        let src_row = &src[row_idx * width..(row_idx + 1) * width];
+        dst_row[..width].copy_from_slice(src_row);
+    }
+}
+
+fn encode_single_av1_frame<T: Pixel>(
+    enc_cfg: EncoderConfig,
+    threads: usize,
+    fill_frame: impl FnOnce(&mut Frame<T>),
+) -> Result<Vec<u8>> {
+    let rav1e_cfg = Rav1eConfig::new()
+        .with_encoder_config(enc_cfg)
+        .with_threads(threads);
+
+    let mut ctx = rav1e_cfg
+        .new_context::<T>()
+        .context("failed to initialize rav1e AV1 encoder context")?;
+
+    let mut frame = ctx.new_frame();
+    fill_frame(&mut frame);
+
+    ctx.send_frame(frame)
+        .context("failed to submit still frame to rav1e")?;
+    ctx.flush();
+
+    loop {
+        match ctx.receive_packet() {
+            Ok(pkt) => return Ok(pkt.data),
+            Err(EncoderStatus::NeedMoreData) => continue,
+            Err(EncoderStatus::Encoded) => continue,
+            Err(EncoderStatus::LimitReached) => {
+                bail!("rav1e reached frame limit before emitting still packet")
+            }
+            Err(other) => bail!("rav1e encoding failed: {other:?}"),
+        }
+    }
+}
+
+/// Encodes a 10-bit BT.2020 PQ planar YCbCr image into a complete HDR `.avif` file
+/// with explicit CICP `colr` (`nclx`) metadata (`primaries=9, transfer=16, matrix=9, full_range=true`).
+pub fn encode_hdr_bt2020_pq_avif(yuv: &YuvPlanar10, cfg: &ScreenshotConfig) -> Result<Vec<u8>> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16);
+
+    let color_desc = ColorDescription {
+        color_primaries: ColorPrimaries::BT2020,
+        transfer_characteristics: TransferCharacteristics::SMPTE2084,
+        matrix_coefficients: MatrixCoefficients::BT2020NCL,
+    };
+
+    let enc_cfg = build_encoder_config(
+        yuv.width,
+        yuv.height,
+        10,
+        yuv.subsampling,
+        color_desc,
+        cfg,
+        threads,
+    );
+
+    let av1_obu = encode_single_av1_frame::<u16>(enc_cfg, threads, |frame| {
+        copy_plane(frame, 0, &yuv.y, yuv.width, yuv.height);
+        copy_plane(frame, 1, &yuv.cb, yuv.chroma_width, yuv.chroma_height);
+        copy_plane(frame, 2, &yuv.cr, yuv.chroma_width, yuv.chroma_height);
+    })?;
+
+    let mut aviffy = Aviffy::new();
+    aviffy
+        .set_color_primaries(avif_c::ColorPrimaries::Bt2020)
+        .set_transfer_characteristics(avif_c::TransferCharacteristics::Smpte2084)
+        .set_matrix_coefficients(avif_c::MatrixCoefficients::Bt2020Ncl)
+        .set_full_color_range(true);
+
+    Ok(aviffy.to_vec(&av1_obu, None, yuv.width as u32, yuv.height as u32, 10))
+}
+
+/// Encodes an 8-bit sRGB/BT.709 planar YCbCr image into a complete SDR `.avif` file
+/// with explicit CICP `colr` (`nclx`) metadata (`primaries=1, transfer=13, matrix=1, full_range=true`).
+pub fn encode_sdr_srgb_avif(yuv: &YuvPlanar8, cfg: &ScreenshotConfig) -> Result<Vec<u8>> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16);
+
+    let color_desc = ColorDescription {
+        color_primaries: ColorPrimaries::BT709,
+        transfer_characteristics: TransferCharacteristics::SRGB,
+        matrix_coefficients: MatrixCoefficients::BT709,
+    };
+
+    let enc_cfg = build_encoder_config(
+        yuv.width,
+        yuv.height,
+        8,
+        yuv.subsampling,
+        color_desc,
+        cfg,
+        threads,
+    );
+
+    let av1_obu = encode_single_av1_frame::<u8>(enc_cfg, threads, |frame| {
+        copy_plane(frame, 0, &yuv.y, yuv.width, yuv.height);
+        copy_plane(frame, 1, &yuv.cb, yuv.chroma_width, yuv.chroma_height);
+        copy_plane(frame, 2, &yuv.cr, yuv.chroma_width, yuv.chroma_height);
+    })?;
+
+    let mut aviffy = Aviffy::new();
+    aviffy
+        .set_color_primaries(avif_c::ColorPrimaries::Bt709)
+        .set_transfer_characteristics(avif_c::TransferCharacteristics::Srgb)
+        .set_matrix_coefficients(avif_c::MatrixCoefficients::Bt709)
+        .set_full_color_range(true);
+
+    Ok(aviffy.to_vec(&av1_obu, None, yuv.width as u32, yuv.height as u32, 8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::native_still::color::{
+        convert_bgra8_srgb_to_bt709_8bit, convert_scrgb16f_to_bt2020_pq_10bit,
+    };
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn encodes_valid_10bit_hdr_avif_with_bt2020_pq_cicp_box() {
+        let width = 32;
+        let height = 32;
+        // 1000-nit HDR highlight gradient in f16 (0x4a00 = 12.5 scRGB)
+        let mut rgba16f = vec![0u16; width * height * 4];
+        for px in rgba16f.as_chunks_mut::<4>().0 {
+            px[0] = 0x4a00; // R: 1000 nits
+            px[1] = 0x3c00; // G: 80 nits
+            px[2] = 0x3800; // B: 40 nits
+            px[3] = 0x3c00; // A: 1.0
+        }
+
+        let cfg = ScreenshotConfig {
+            speed: 10,
+            ..ScreenshotConfig::default()
+        };
+        let yuv =
+            convert_scrgb16f_to_bt2020_pq_10bit(&rgba16f, width, height, cfg.chroma_subsampling);
+        let avif = encode_hdr_bt2020_pq_avif(&yuv, &cfg).expect("encode HDR AVIF");
+
+        // ISO-BMFF ftypavif header
+        assert!(contains_bytes(&avif[..32], b"ftypavif"));
+        // Explicit colr/nclx box: primaries=9 (0x0009), transfer=16 (0x0010), matrix=9 (0x0009), full_range=0x80
+        let expected_nclx = [
+            b'c', b'o', b'l', b'r', b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x10, 0x00, 0x09,
+            0x80,
+        ];
+        assert!(
+            contains_bytes(&avif, &expected_nclx),
+            "missing expected BT.2020 PQ CICP colr/nclx box in AVIF output"
+        );
+    }
+
+    #[test]
+    fn encodes_valid_sdr_avif_with_bt709_srgb_cicp_box() {
+        let width = 32;
+        let height = 32;
+        let mut bgra = vec![0u8; width * height * 4];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[0] = 220;
+            px[1] = 140;
+            px[2] = 40;
+            px[3] = 255;
+        }
+
+        let cfg = ScreenshotConfig {
+            speed: 10,
+            ..ScreenshotConfig::default()
+        };
+        let yuv = convert_bgra8_srgb_to_bt709_8bit(&bgra, width, height, cfg.chroma_subsampling);
+        let avif = encode_sdr_srgb_avif(&yuv, &cfg).expect("encode SDR AVIF");
+
+        assert!(contains_bytes(&avif[..32], b"ftypavif"));
+        // Explicit colr/nclx box: primaries=1 (0x0001), transfer=13 (0x000d), matrix=1 (0x0001), full_range=0x80
+        let expected_nclx = [
+            b'c', b'o', b'l', b'r', b'n', b'c', b'l', b'x', 0x00, 0x01, 0x00, 0x0d, 0x00, 0x01,
+            0x80,
+        ];
+        assert!(
+            contains_bytes(&avif, &expected_nclx),
+            "missing expected BT.709 sRGB CICP colr/nclx box in AVIF output"
+        );
+    }
+}

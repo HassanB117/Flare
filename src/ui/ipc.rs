@@ -1,0 +1,187 @@
+//! Zero-port, anonymous-pipe JSON-lines IPC between the background Flare tray daemon
+//! and the on-demand `flare.exe --dashboard` egui window process.
+//!
+//! When the dashboard window closes, its child process exits cleanly so Windows reclaims
+//! 100% of GPU driver DLLs, VRAM, and UI heap memory.
+
+use std::env;
+use std::process::Stdio;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::backend::BackendStatus;
+use crate::backend::native_still::display::DisplayColorSummary;
+use crate::config::Config;
+
+/// Complete live state snapshot pushed from the tray host to the dashboard UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardSnapshot {
+    pub status: BackendStatus,
+    pub display: DisplayColorSummary,
+    pub config: Config,
+    pub autostart_enabled: bool,
+    pub obs_setup_ready: bool,
+    pub obs_missing_items: Vec<String>,
+}
+
+/// Messages sent from the tray host -> dashboard child over `stdin` (1 JSON line per message).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HostToUiMessage {
+    Snapshot(Box<DashboardSnapshot>),
+    Focus,
+    Shutdown,
+}
+
+/// Triggerable actions sent from dashboard child -> tray host over `stdout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SimpleDashboardAction {
+    SaveReplay,
+    ToggleRecording,
+    TakeScreenshot,
+    ToggleReplayBuffer,
+    ToggleEngineStandby,
+    ToggleIdleMode,
+    ToggleAutoStart,
+    RunBackendSetup,
+    OpenCapturesFolder,
+    OpenConfigFile,
+}
+
+/// Messages sent from the dashboard child -> tray host over `stdout` (1 JSON line per message).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum UiToHostMessage {
+    TriggerAction(SimpleDashboardAction),
+    ApplyConfig(Box<Config>),
+}
+
+/// Host-side handle managing the optional running `flare.exe --dashboard` child process.
+pub struct DashboardProcessHandle {
+    tx: mpsc::UnboundedSender<HostToUiMessage>,
+}
+
+impl DashboardProcessHandle {
+    /// Spawns `flare.exe --dashboard` wired via anonymous stdin/stdout pipes.
+    /// Incoming `UiToHostMessage`s are forwarded into `on_message`.
+    pub fn spawn(
+        initial_snapshot: DashboardSnapshot,
+        on_message: impl Fn(UiToHostMessage) + Send + 'static,
+    ) -> Result<Self> {
+        let exe = env::current_exe().context("failed to locate current flare.exe")?;
+        let mut child = Command::new(&exe)
+            .arg("--dashboard")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("failed to spawn dashboard UI from {}", exe.display()))?;
+
+        let mut child_stdin = child
+            .stdin
+            .take()
+            .context("dashboard child stdin pipe unavailable")?;
+        let child_stdout = child
+            .stdout
+            .take()
+            .context("dashboard child stdout pipe unavailable")?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<HostToUiMessage>();
+        let _ = tx.send(HostToUiMessage::Snapshot(Box::new(initial_snapshot)));
+
+        // Writer task: streams JSON lines into child stdin
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let is_shutdown = matches!(msg, HostToUiMessage::Shutdown);
+                match serde_json::to_string(&msg) {
+                    Ok(mut line) => {
+                        line.push('\n');
+                        if child_stdin.write_all(line.as_bytes()).await.is_err()
+                            || child_stdin.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Failed to serialize HostToUiMessage");
+                    }
+                }
+                if is_shutdown {
+                    break;
+                }
+            }
+            drop(child_stdin);
+            let _ = child.wait().await;
+            debug!("Dashboard UI child process exited cleanly");
+        });
+
+        // Reader task: receives JSON-line commands from child stdout
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(child_stdout).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<UiToHostMessage>(trimmed) {
+                    Ok(msg) => on_message(msg),
+                    Err(err) => {
+                        debug!(error = %err, line = trimmed, "Ignored non-JSON stdout from dashboard");
+                    }
+                }
+            }
+            info!("Dashboard UI closed");
+        });
+
+        Ok(Self { tx })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
+    pub fn send(&self, msg: HostToUiMessage) -> bool {
+        self.tx.send(msg).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_messages_roundtrip_json() {
+        let snap = DashboardSnapshot {
+            status: BackendStatus::Ready {
+                replay_active: true,
+                recording_active: false,
+            },
+            display: DisplayColorSummary {
+                width: 2560,
+                height: 1440,
+                hdr_enabled: true,
+                bits_per_channel: 10,
+            },
+            config: Config::default(),
+            autostart_enabled: false,
+            obs_setup_ready: true,
+            obs_missing_items: Vec::new(),
+        };
+
+        let host_msg = HostToUiMessage::Snapshot(Box::new(snap));
+        let json = serde_json::to_string(&host_msg).expect("serialize host msg");
+        let parsed: HostToUiMessage = serde_json::from_str(&json).expect("deserialize host msg");
+        assert!(matches!(parsed, HostToUiMessage::Snapshot(_)));
+
+        let ui_msg = UiToHostMessage::TriggerAction(SimpleDashboardAction::TakeScreenshot);
+        let json2 = serde_json::to_string(&ui_msg).expect("serialize ui msg");
+        let parsed2: UiToHostMessage = serde_json::from_str(&json2).expect("deserialize ui msg");
+        assert!(matches!(
+            parsed2,
+            UiToHostMessage::TriggerAction(SimpleDashboardAction::TakeScreenshot)
+        ));
+    }
+}

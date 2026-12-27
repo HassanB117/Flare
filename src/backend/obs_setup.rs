@@ -327,6 +327,89 @@ pub fn apply_obs_setup(plan: &SetupPlan, obs_cfg: &mut ObsConfig) -> Result<()> 
     Ok(())
 }
 
+/// Patches `[Video]` `ColorFormat` and `ColorSpace` inside an isolated `FlareCapture` `basic.ini`
+/// to match Windows HDR (`P010` / `2100PQ`) or SDR (`NV12` / `709`) without altering other settings.
+/// Returns `(patched_contents, changed)`.
+pub fn patch_basic_ini_color_mode(raw: &str, hdr: bool) -> (String, bool) {
+    let (target_format, target_space) = if hdr {
+        ("P010", "2100PQ")
+    } else {
+        ("NV12", "709")
+    };
+
+    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = raw.ends_with('\n');
+    let mut in_video = false;
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_video = trimmed.eq_ignore_ascii_case("[Video]");
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        if in_video {
+            if let Some(val) = trimmed.strip_prefix("ColorFormat=") {
+                if val.trim() != target_format {
+                    changed = true;
+                }
+                out_lines.push(format!("ColorFormat={target_format}"));
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix("ColorSpace=") {
+                if val.trim() != target_space {
+                    changed = true;
+                }
+                out_lines.push(format!("ColorSpace={target_space}"));
+                continue;
+            }
+        }
+
+        out_lines.push(line.to_string());
+    }
+
+    let mut joined = out_lines.join(line_ending);
+    if trailing_newline {
+        joined.push_str(line_ending);
+    }
+    (joined, changed)
+}
+
+/// Syncs ONLY the isolated `FlareCapture` profile's `basic.ini` color mode (`P010`/`2100PQ` vs
+/// `NV12`/`709`) to match the current display HDR state before launching OBS.
+pub fn sync_flare_profile_color_mode(profile_name: &str, hdr: bool) -> Result<bool> {
+    let obs_dir = obs_config_dir()?;
+    let ini_path = obs_dir
+        .join("basic")
+        .join("profiles")
+        .join(profile_name)
+        .join("basic.ini");
+    if !ini_path.exists() {
+        return Ok(false);
+    }
+
+    let raw = fs::read_to_string(&ini_path)
+        .with_context(|| format!("failed to read {}", ini_path.display()))?;
+    let (patched, changed) = patch_basic_ini_color_mode(&raw, hdr);
+    if changed {
+        fs::write(&ini_path, patched)
+            .with_context(|| format!("failed to update {}", ini_path.display()))?;
+        info!(
+            profile = profile_name,
+            mode = if hdr {
+                "HDR (P010 / 2100PQ)"
+            } else {
+                "SDR (NV12 / 709)"
+            },
+            "Synced isolated FlareCapture OBS profile color space to display"
+        );
+    }
+    Ok(changed)
+}
+
 /// Syncs existing OBS WebSocket port & password into `ObsConfig` if `FlareCapture` was already set up.
 pub fn sync_existing_websocket_credentials(obs_cfg: &mut ObsConfig) {
     let Ok(obs_dir) = obs_config_dir() else {
@@ -711,7 +794,10 @@ fn detect_primary_gpu() -> (GpuVendor, String) {
                 _ => GpuVendor::Unknown,
             };
             let vram = desc.DedicatedVideoMemory;
-            if best.as_ref().is_none_or(|(best_vram, _, _)| vram > *best_vram) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_vram, _, _)| vram > *best_vram)
+            {
                 best = Some((vram, vendor, name));
             }
         }
@@ -790,6 +876,23 @@ fn generate_ws_password() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_basic_ini_toggles_hdr_and_sdr_preserving_other_keys() {
+        let sample = "[General]\r\nName=FlareCapture\r\n\r\n[Video]\r\nBaseCX=2560\r\nColorFormat=P010\r\nColorSpace=2100PQ\r\nColorRange=Partial\r\n\r\n[AdvOut]\r\nRecRB=true\r\n";
+        let (sdr, changed_to_sdr) = patch_basic_ini_color_mode(sample, false);
+        assert!(changed_to_sdr);
+        assert!(sdr.contains("ColorFormat=NV12\r\nColorSpace=709\r\n"));
+        assert!(sdr.contains("BaseCX=2560\r\n"));
+        assert!(sdr.contains("RecRB=true\r\n"));
+
+        let (_, changed_again) = patch_basic_ini_color_mode(&sdr, false);
+        assert!(!changed_again);
+
+        let (hdr, changed_to_hdr) = patch_basic_ini_color_mode(&sdr, true);
+        assert!(changed_to_hdr);
+        assert_eq!(hdr, sample);
+    }
 
     #[test]
     fn picks_amd_av1_for_rx_9060_xt() {

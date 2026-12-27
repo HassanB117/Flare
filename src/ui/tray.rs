@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::backend::BackendStatus;
-use crate::config::HotkeyConfig;
+use crate::backend::native_still::display::DisplayColorSummary;
+use crate::config::{HotkeyConfig, IdleMode};
 use crate::core::FlareAction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,20 +27,37 @@ pub struct TrayController {
     replay_seconds: u32,
     hotkeys: HotkeyConfig,
     status_item: MenuItem,
+    display_item: MenuItem,
     save_replay_item: MenuItem,
     toggle_rec_item: MenuItem,
     screenshot_item: MenuItem,
     toggle_replay_item: MenuItem,
+    toggle_engine_item: MenuItem,
+    idle_mode_item: MenuItem,
+    autostart_item: CheckMenuItem,
     menu_actions: HashMap<MenuId, FlareAction>,
 }
 
 impl TrayController {
-    pub fn new(hotkeys: HotkeyConfig, replay_seconds: u32) -> Result<Self> {
+    pub fn new(
+        hotkeys: HotkeyConfig,
+        replay_seconds: u32,
+        idle_mode: IdleMode,
+        display: &DisplayColorSummary,
+        autostart_enabled: bool,
+    ) -> Result<Self> {
         let icon_idle = build_badge_icon([120, 128, 142], [185, 192, 204])?;
         let icon_ready = build_badge_icon([245, 130, 32], [255, 206, 84])?;
         let icon_recording = build_badge_icon([225, 45, 57], [255, 130, 130])?;
 
-        let status_item = MenuItem::new("Flare — Connecting...", false, None);
+        let initial_status = match idle_mode {
+            IdleMode::AlwaysReady => "Flare — Connecting...",
+            IdleMode::OnDemand => "Flare — Standby (On-Demand)",
+        };
+        let status_item = MenuItem::new(initial_status, false, None);
+        let display_item = MenuItem::new(display.tray_label(), false, None);
+
+        let open_dashboard_item = MenuItem::new("Open Flare Dashboard", true, None);
         let save_replay_item = MenuItem::new(
             format!(
                 "Save Last {}s Replay ({})",
@@ -54,11 +72,23 @@ impl TrayController {
             None,
         );
         let screenshot_item = MenuItem::new(
-            format!("Take Screenshot ({})", hotkeys.screenshot),
+            format!("Take HDR/SDR AVIF Screenshot ({})", hotkeys.screenshot),
             true,
             None,
         );
         let toggle_replay_item = MenuItem::new("Pause Replay Buffer", true, None);
+        let toggle_engine_item = MenuItem::new(
+            match idle_mode {
+                IdleMode::AlwaysReady => "Put Engine to Standby",
+                IdleMode::OnDemand => "Wake Capture Engine",
+            },
+            true,
+            None,
+        );
+        let idle_mode_item = MenuItem::new(idle_mode_label(idle_mode), true, None);
+        let autostart_item =
+            CheckMenuItem::new("Start with Windows", true, autostart_enabled, None);
+
         let open_folder_item = MenuItem::new("Open Captures Folder", true, None);
         let open_config_item = MenuItem::new("Open Config File", true, None);
         let reload_config_item = MenuItem::new("Reload Config", true, None);
@@ -67,11 +97,18 @@ impl TrayController {
 
         let menu = Menu::new();
         menu.append(&status_item)?;
+        menu.append(&display_item)?;
+        menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&open_dashboard_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&save_replay_item)?;
         menu.append(&toggle_rec_item)?;
         menu.append(&screenshot_item)?;
         menu.append(&toggle_replay_item)?;
+        menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&toggle_engine_item)?;
+        menu.append(&idle_mode_item)?;
+        menu.append(&autostart_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&open_folder_item)?;
         menu.append(&open_config_item)?;
@@ -81,6 +118,7 @@ impl TrayController {
         menu.append(&quit_item)?;
 
         let mut menu_actions = HashMap::new();
+        menu_actions.insert(open_dashboard_item.id().clone(), FlareAction::OpenDashboard);
         menu_actions.insert(save_replay_item.id().clone(), FlareAction::SaveReplay);
         menu_actions.insert(toggle_rec_item.id().clone(), FlareAction::ToggleRecording);
         menu_actions.insert(screenshot_item.id().clone(), FlareAction::TakeScreenshot);
@@ -88,6 +126,12 @@ impl TrayController {
             toggle_replay_item.id().clone(),
             FlareAction::ToggleReplayBuffer,
         );
+        menu_actions.insert(
+            toggle_engine_item.id().clone(),
+            FlareAction::ToggleEngineStandby,
+        );
+        menu_actions.insert(idle_mode_item.id().clone(), FlareAction::ToggleIdleMode);
+        menu_actions.insert(autostart_item.id().clone(), FlareAction::ToggleAutoStart);
         menu_actions.insert(
             open_folder_item.id().clone(),
             FlareAction::OpenCapturesFolder,
@@ -99,7 +143,7 @@ impl TrayController {
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Flare — Starting...")
+            .with_tooltip(initial_status)
             .with_icon(icon_idle.clone())
             .build()
             .context("failed to create Windows system tray icon")?;
@@ -113,10 +157,14 @@ impl TrayController {
             replay_seconds,
             hotkeys,
             status_item,
+            display_item,
             save_replay_item,
             toggle_rec_item,
             screenshot_item,
             toggle_replay_item,
+            toggle_engine_item,
+            idle_mode_item,
+            autostart_item,
             menu_actions,
         })
     }
@@ -126,20 +174,41 @@ impl TrayController {
     }
 
     pub fn update_status(&mut self, status: &BackendStatus) {
-        let (state, status_label, tooltip, rec_label, replay_label) = match status {
+        let (state, status_label, tooltip, rec_label, replay_label, engine_label) = match status {
+            BackendStatus::Standby => (
+                TrayState::Idle,
+                "Flare — Standby (On-Demand)".to_string(),
+                "Flare — Standby (Screenshots Ready)".to_string(),
+                format!("Start Recording ({})", self.hotkeys.toggle_recording),
+                "Wake Capture Engine",
+                "Wake Capture Engine",
+            ),
             BackendStatus::Disconnected => (
                 TrayState::Idle,
                 "Flare — Disconnected".to_string(),
-                "Flare — Disconnected",
+                "Flare — Disconnected (Screenshots Ready)".to_string(),
                 format!("Start Recording ({})", self.hotkeys.toggle_recording),
                 "Reconnect Capture Engine",
+                "Wake Capture Engine",
             ),
             BackendStatus::Connecting => (
                 TrayState::Idle,
                 "Flare — Connecting...".to_string(),
-                "Flare — Connecting to OBS...",
+                "Flare — Connecting to OBS...".to_string(),
                 format!("Start Recording ({})", self.hotkeys.toggle_recording),
                 "Connecting...",
+                "Put Engine to Standby",
+            ),
+            BackendStatus::Reconnecting {
+                attempt,
+                max_attempts,
+            } => (
+                TrayState::Idle,
+                format!("Flare — Reconnecting ({attempt}/{max_attempts})..."),
+                format!("Flare — Reconnecting to OBS ({attempt}/{max_attempts})..."),
+                format!("Start Recording ({})", self.hotkeys.toggle_recording),
+                "Reconnect Now",
+                "Put Engine to Standby",
             ),
             BackendStatus::Ready {
                 replay_active,
@@ -149,29 +218,32 @@ impl TrayController {
                     (
                         TrayState::Recording,
                         "Flare — Recording...".to_string(),
-                        "Flare — Recording Active",
+                        "Flare — Recording Active".to_string(),
                         format!("Stop Recording ({})", self.hotkeys.toggle_recording),
                         if *replay_active {
                             "Pause Replay Buffer"
                         } else {
                             "Resume Replay Buffer"
                         },
+                        "Put Engine to Standby",
                     )
                 } else if *replay_active {
                     (
                         TrayState::Ready,
                         format!("Flare — Replay Ready ({}s)", self.replay_seconds),
-                        "Flare — 30s Replay Buffer Ready",
+                        format!("Flare — {}s Replay Buffer Ready", self.replay_seconds),
                         format!("Start Recording ({})", self.hotkeys.toggle_recording),
                         "Pause Replay Buffer",
+                        "Put Engine to Standby",
                     )
                 } else {
                     (
                         TrayState::Idle,
                         "Flare — Replay Paused".to_string(),
-                        "Flare — Ready (Replay Paused)",
+                        "Flare — Ready (Replay Paused)".to_string(),
                         format!("Start Recording ({})", self.hotkeys.toggle_recording),
                         "Resume Replay Buffer",
+                        "Put Engine to Standby",
                     )
                 }
             }
@@ -180,6 +252,7 @@ impl TrayController {
         self.status_item.set_text(status_label);
         self.toggle_rec_item.set_text(rec_label);
         self.toggle_replay_item.set_text(replay_label);
+        self.toggle_engine_item.set_text(engine_label);
         let _ = self.tray_icon.set_tooltip(Some(tooltip));
 
         if state != self.current_state {
@@ -193,6 +266,18 @@ impl TrayController {
         }
     }
 
+    pub fn update_display(&mut self, display: &DisplayColorSummary) {
+        self.display_item.set_text(display.tray_label());
+    }
+
+    pub fn update_idle_mode(&mut self, mode: IdleMode) {
+        self.idle_mode_item.set_text(idle_mode_label(mode));
+    }
+
+    pub fn update_autostart(&mut self, enabled: bool) {
+        self.autostart_item.set_checked(enabled);
+    }
+
     pub fn update_hotkeys(&mut self, hotkeys: HotkeyConfig) {
         self.hotkeys = hotkeys;
         self.save_replay_item.set_text(format!(
@@ -200,7 +285,7 @@ impl TrayController {
             self.replay_seconds, self.hotkeys.save_replay
         ));
         self.screenshot_item.set_text(format!(
-            "Take Screenshot ({})",
+            "Take HDR/SDR AVIF Screenshot ({})",
             self.hotkeys.screenshot
         ));
         let rec_prefix = if self.current_state == TrayState::Recording {
@@ -210,6 +295,13 @@ impl TrayController {
         };
         self.toggle_rec_item
             .set_text(format!("{rec_prefix} ({})", self.hotkeys.toggle_recording));
+    }
+}
+
+fn idle_mode_label(mode: IdleMode) -> &'static str {
+    match mode {
+        IdleMode::AlwaysReady => "Idle Mode: Always Ready (Switch to On-Demand)",
+        IdleMode::OnDemand => "Idle Mode: On-Demand (Switch to Always Ready)",
     }
 }
 
