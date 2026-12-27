@@ -119,6 +119,21 @@ fn encode_single_av1_frame<T: Pixel>(
     }
 }
 
+fn configure_aviffy_subsampling(aviffy: &mut Aviffy, subsampling: ChromaSubsampling) {
+    match subsampling {
+        ChromaSubsampling::Cs420 => {
+            aviffy
+                .set_chroma_subsampling((true, true))
+                .set_seq_profile(0);
+        }
+        ChromaSubsampling::Cs444 => {
+            aviffy
+                .set_chroma_subsampling((false, false))
+                .set_seq_profile(1);
+        }
+    }
+}
+
 /// Encodes a 10-bit BT.2020 PQ planar YCbCr image into a complete HDR `.avif` file
 /// with explicit CICP `colr` (`nclx`) metadata (`primaries=9, transfer=16, matrix=9, full_range=true`).
 pub fn encode_hdr_bt2020_pq_avif(yuv: &YuvPlanar10, cfg: &ScreenshotConfig) -> Result<Vec<u8>> {
@@ -150,13 +165,28 @@ pub fn encode_hdr_bt2020_pq_avif(yuv: &YuvPlanar10, cfg: &ScreenshotConfig) -> R
     })?;
 
     let mut aviffy = Aviffy::new();
+    configure_aviffy_subsampling(&mut aviffy, yuv.subsampling);
     aviffy
         .set_color_primaries(avif_c::ColorPrimaries::Bt2020)
         .set_transfer_characteristics(avif_c::TransferCharacteristics::Smpte2084)
         .set_matrix_coefficients(avif_c::MatrixCoefficients::Bt2020Ncl)
         .set_full_color_range(true);
+    if yuv.max_cll > 0 {
+        aviffy.set_content_light_level(yuv.max_cll, yuv.max_fall);
+    }
 
-    Ok(aviffy.to_vec(&av1_obu, None, yuv.width as u32, yuv.height as u32, 10))
+    let mut out = Vec::with_capacity(av1_obu.len() + 512);
+    aviffy
+        .write(
+            &mut out,
+            &av1_obu,
+            None,
+            yuv.width as u32,
+            yuv.height as u32,
+            10,
+        )
+        .context("failed to serialize 10-bit HDR AVIF container")?;
+    Ok(out)
 }
 
 /// Encodes an 8-bit sRGB/BT.709 planar YCbCr image into a complete SDR `.avif` file
@@ -190,13 +220,25 @@ pub fn encode_sdr_srgb_avif(yuv: &YuvPlanar8, cfg: &ScreenshotConfig) -> Result<
     })?;
 
     let mut aviffy = Aviffy::new();
+    configure_aviffy_subsampling(&mut aviffy, yuv.subsampling);
     aviffy
         .set_color_primaries(avif_c::ColorPrimaries::Bt709)
         .set_transfer_characteristics(avif_c::TransferCharacteristics::Srgb)
         .set_matrix_coefficients(avif_c::MatrixCoefficients::Bt709)
         .set_full_color_range(true);
 
-    Ok(aviffy.to_vec(&av1_obu, None, yuv.width as u32, yuv.height as u32, 8))
+    let mut out = Vec::with_capacity(av1_obu.len() + 512);
+    aviffy
+        .write(
+            &mut out,
+            &av1_obu,
+            None,
+            yuv.width as u32,
+            yuv.height as u32,
+            8,
+        )
+        .context("failed to serialize 8-bit SDR AVIF container")?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -208,6 +250,20 @@ mod tests {
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn parse_av1c_box(avif: &[u8]) -> (u8, bool, bool, bool) {
+        let pos = avif
+            .windows(4)
+            .position(|w| w == b"av1C")
+            .expect("missing av1C box in AVIF output");
+        let b1 = avif[pos + 5];
+        let b2 = avif[pos + 6];
+        let seq_profile = (b1 >> 5) & 0x07;
+        let high_bitdepth = ((b2 >> 6) & 0x01) != 0;
+        let sub_x = ((b2 >> 3) & 0x01) != 0;
+        let sub_y = ((b2 >> 2) & 0x01) != 0;
+        (seq_profile, high_bitdepth, sub_x, sub_y)
     }
 
     #[test]
@@ -233,6 +289,8 @@ mod tests {
 
         // ISO-BMFF ftypavif header
         assert!(contains_bytes(&avif[..32], b"ftypavif"));
+        // Default 4:4:4 must declare seq_profile=1, high_bitdepth=true, subsampling=(0, 0)
+        assert_eq!(parse_av1c_box(&avif), (1, true, false, false));
         // Explicit colr/nclx box: primaries=9 (0x0009), transfer=16 (0x0010), matrix=9 (0x0009), full_range=0x80
         let expected_nclx = [
             b'c', b'o', b'l', b'r', b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x10, 0x00, 0x09,
@@ -242,6 +300,26 @@ mod tests {
             contains_bytes(&avif, &expected_nclx),
             "missing expected BT.2020 PQ CICP colr/nclx box in AVIF output"
         );
+        // Verify HDR Content Light Level (clli) metadata box is emitted
+        assert!(
+            contains_bytes(&avif, b"clli"),
+            "missing expected HDR clli box in AVIF output"
+        );
+
+        // 4:2:0 must declare seq_profile=0, high_bitdepth=true, subsampling=(1, 1)
+        let cfg_420 = ScreenshotConfig {
+            speed: 10,
+            chroma_subsampling: ChromaSubsampling::Cs420,
+            ..ScreenshotConfig::default()
+        };
+        let yuv_420 = convert_scrgb16f_to_bt2020_pq_10bit(
+            &rgba16f,
+            width,
+            height,
+            cfg_420.chroma_subsampling,
+        );
+        let avif_420 = encode_hdr_bt2020_pq_avif(&yuv_420, &cfg_420).expect("encode HDR 420 AVIF");
+        assert_eq!(parse_av1c_box(&avif_420), (0, true, true, true));
     }
 
     #[test]
@@ -264,6 +342,8 @@ mod tests {
         let avif = encode_sdr_srgb_avif(&yuv, &cfg).expect("encode SDR AVIF");
 
         assert!(contains_bytes(&avif[..32], b"ftypavif"));
+        // Default 8-bit 4:4:4 must declare seq_profile=1, high_bitdepth=false, subsampling=(0, 0)
+        assert_eq!(parse_av1c_box(&avif), (1, false, false, false));
         // Explicit colr/nclx box: primaries=1 (0x0001), transfer=13 (0x000d), matrix=1 (0x0001), full_range=0x80
         let expected_nclx = [
             b'c', b'o', b'l', b'r', b'n', b'c', b'l', b'x', 0x00, 0x01, 0x00, 0x0d, 0x00, 0x01,

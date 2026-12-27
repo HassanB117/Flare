@@ -1,11 +1,14 @@
 //! Recent captures scanner and Windows Explorer/Shell file actions for the Dashboard UI.
 
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{PCWSTR, w};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureKind {
@@ -127,17 +130,40 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Opens a file with its default Windows handler (Photos, Media Player, etc.).
+/// Opens a file with its default Windows handler (Photos, Media Player, etc.) via `ShellExecuteW`
+/// so there is no console flash and special characters (`&`, spaces, parentheses) work safely.
 pub fn open_capture_file(path: &Path) {
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", &path.to_string_lossy()])
-        .spawn();
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// Opens Windows Explorer with the exact file highlighted.
 pub fn reveal_in_explorer(path: &Path) {
-    let arg = format!("/select,{}", path.display());
-    let _ = Command::new("explorer.exe").arg(arg).spawn();
+    let params = format!("/select,\"{}\"", path.display());
+    let wide_params: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(wide_params.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 #[cfg(test)]

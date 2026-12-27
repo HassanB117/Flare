@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use obws::Client;
-use obws::events::Event;
+use obws::events::{Event, OutputState};
 use obws::requests::profiles::SetParameter;
 use obws::requests::sources::{SaveScreenshot, SourceId};
 use tokio::process::{Child, Command};
@@ -24,16 +24,20 @@ use windows::core::BOOL;
 use crate::backend::native_still::display::query_primary_display_summary;
 use crate::backend::obs_setup::{
     is_obs_running, locate_obs_executable, sync_flare_profile_color_mode,
-    sync_flare_profile_replay_buffer,
+    sync_flare_profile_rec_path, sync_flare_profile_replay_buffer,
+    sync_flare_profile_video_bitrate,
 };
 use crate::backend::{BackendError, BackendEvent, BackendStatus, CaptureBackend};
-use crate::config::{ObsConfig, clamp_replay_buffer_seconds, recommended_replay_buffer_ram_mb};
+use crate::config::{
+    Config, ObsConfig, clamp_replay_buffer_seconds, recommended_replay_buffer_ram_mb,
+};
 
 /// OBS Studio backend controlled strictly through `obs-websocket` v5 (`obws`).
 /// All OBS-specific flags, profile/collection isolation, and WebSocket types stay in this file.
 pub struct ObsBackend {
     config: ObsConfig,
-    client: Option<Arc<Client>>,
+    output_dir: Option<PathBuf>,
+    client: Arc<RwLock<Option<Arc<Client>>>>,
     obs_child: Option<Child>,
     event_task: Option<JoinHandle<()>>,
     events_tx: broadcast::Sender<BackendEvent>,
@@ -47,7 +51,8 @@ impl ObsBackend {
         let (events_tx, _) = broadcast::channel(64);
         Self {
             config,
-            client: None,
+            output_dir: None,
+            client: Arc::new(RwLock::new(None)),
             obs_child: None,
             event_task: None,
             events_tx,
@@ -55,6 +60,11 @@ impl ObsBackend {
             intentional_stop: Arc::new(AtomicBool::new(false)),
             launched_with_hdr: None,
         }
+    }
+
+    pub fn with_output_dir(mut self, output_dir: PathBuf) -> Self {
+        self.output_dir = Some(output_dir);
+        self
     }
 
     /// Builds the headless, profile-isolated OBS Studio launch arguments.
@@ -111,11 +121,23 @@ impl ObsBackend {
             }
         }
 
+        if let Some(ref out_dir) = self.output_dir
+            && let Err(err) = sync_flare_profile_rec_path(&self.config.profile, out_dir)
+        {
+            warn!(error = %err, "Failed to sync FlareCapture staging path before launch");
+        }
+
         if let Err(err) = sync_flare_profile_replay_buffer(
             &self.config.profile,
             self.config.replay_buffer_seconds,
         ) {
             warn!(error = %err, "Failed to sync FlareCapture replay buffer duration before launch");
+        }
+
+        if let Err(err) =
+            sync_flare_profile_video_bitrate(&self.config.profile, self.config.video_bitrate_kbps)
+        {
+            warn!(error = %err, "Failed to sync FlareCapture video bitrate before launch");
         }
 
         let args = self.build_launch_args();
@@ -132,8 +154,12 @@ impl ObsBackend {
         Ok(())
     }
 
-    fn require_client(&self) -> Result<&Arc<Client>, BackendError> {
-        self.client.as_ref().ok_or(BackendError::NotConnected)
+    async fn require_client(&self) -> Result<Arc<Client>, BackendError> {
+        self.client
+            .read()
+            .await
+            .clone()
+            .ok_or(BackendError::NotConnected)
     }
 
     fn spawn_event_listener(&mut self, client: Arc<Client>) {
@@ -143,6 +169,7 @@ impl ObsBackend {
 
         let events_tx = self.events_tx.clone();
         let status_lock = self.status.clone();
+        let client_lock = self.client.clone();
         let intentional_stop = self.intentional_stop.clone();
 
         let handle = tokio::spawn(async move {
@@ -180,7 +207,15 @@ impl ObsBackend {
                         drop(guard);
                         let _ = events_tx.send(BackendEvent::StatusChanged(next));
                     }
-                    Event::RecordStateChanged { active, path, .. } => {
+                    Event::RecordStateChanged {
+                        active,
+                        state,
+                        path,
+                    } => {
+                        if state == OutputState::Stopping {
+                            continue;
+                        }
+                        let is_recording = active || state == OutputState::Started;
                         let mut guard = status_lock.write().await;
                         let replay_active = match *guard {
                             BackendStatus::Ready { replay_active, .. } => replay_active,
@@ -188,13 +223,13 @@ impl ObsBackend {
                         };
                         let next = BackendStatus::Ready {
                             replay_active,
-                            recording_active: active,
+                            recording_active: is_recording,
                         };
                         *guard = next.clone();
                         drop(guard);
                         let _ = events_tx.send(BackendEvent::StatusChanged(next));
 
-                        if !active
+                        if state == OutputState::Stopped
                             && let Some(saved_path) = path
                             && !saved_path.is_empty()
                         {
@@ -205,6 +240,7 @@ impl ObsBackend {
                     }
                     Event::ExitStarted => {
                         info!("OBS Studio exit started");
+                        *client_lock.write().await = None;
                         *status_lock.write().await = BackendStatus::Disconnected;
                         let _ = events_tx
                             .send(BackendEvent::StatusChanged(BackendStatus::Disconnected));
@@ -219,7 +255,8 @@ impl ObsBackend {
                 }
             }
 
-            // Stream ended (OBS disconnected)
+            // Stream ended (OBS disconnected) — clear dead client immediately
+            *client_lock.write().await = None;
             let mut guard = status_lock.write().await;
             if *guard != BackendStatus::Disconnected {
                 *guard = BackendStatus::Disconnected;
@@ -233,6 +270,14 @@ impl ObsBackend {
 
         self.event_task = Some(handle);
     }
+}
+
+fn is_non_transient_ws_error(err: &obws::error::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("4009")
+        || msg.contains("authentication")
+        || msg.contains("unsupported")
+        || msg.contains("version")
 }
 
 #[async_trait]
@@ -255,20 +300,32 @@ impl CaptureBackend for ObsBackend {
                     )));
                 }
 
+                if is_non_transient_ws_error(&first_err) {
+                    self.set_status(BackendStatus::Disconnected).await;
+                    return Err(BackendError::Communication(format!(
+                        "OBS WebSocket rejected connection ({first_err})"
+                    )));
+                }
+
+                let mut spawned_here = false;
                 if !is_obs_running() {
                     if let Err(err) = self.spawn_obs_process() {
                         self.set_status(BackendStatus::Disconnected).await;
                         return Err(err);
                     }
+                    spawned_here = true;
                 } else {
                     info!("OBS Studio process is already running; waiting for WebSocket server");
                 }
 
-                // Startup retry window only (zero polling once connected)
+                // Startup retry window bounded by wall-clock deadline (~15s max)
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
                 let mut connected = None;
                 let mut last_err = first_err.to_string();
-                for attempt in 1..=30 {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut attempt = 0u32;
+                while tokio::time::Instant::now() < deadline {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
                     match self.connect_ws().await {
                         Ok(c) => {
                             info!(attempts = attempt, "Connected to OBS WebSocket v5");
@@ -277,6 +334,10 @@ impl CaptureBackend for ObsBackend {
                         }
                         Err(err) => {
                             last_err = err.to_string();
+                            if is_non_transient_ws_error(&err) {
+                                warn!(error = %last_err, "Stopping OBS connect retries on non-transient error");
+                                break;
+                            }
                         }
                     }
                 }
@@ -284,6 +345,10 @@ impl CaptureBackend for ObsBackend {
                 match connected {
                     Some(c) => c,
                     None => {
+                        if spawned_here && let Some(mut child) = self.obs_child.take() {
+                            warn!("Cleaning up Flare-launched OBS process after WebSocket timeout");
+                            graceful_shutdown_obs_child(&mut child).await;
+                        }
                         self.set_status(BackendStatus::Disconnected).await;
                         return Err(BackendError::Communication(format!(
                             "timed out connecting to OBS WebSocket at {}:{}: {last_err}",
@@ -318,8 +383,8 @@ impl CaptureBackend for ObsBackend {
             replay_active
         };
 
-        self.spawn_event_listener(client.clone());
-        self.client = Some(client);
+        *self.client.write().await = Some(client.clone());
+        self.spawn_event_listener(client);
         self.set_status(BackendStatus::Ready {
             replay_active,
             recording_active,
@@ -329,14 +394,17 @@ impl CaptureBackend for ObsBackend {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), BackendError> {
+    async fn stop(&mut self) -> Result<Option<PathBuf>, BackendError> {
         self.intentional_stop.store(true, Ordering::SeqCst);
         self.launched_with_hdr = None;
-        if let Some(client) = self.client.take() {
+        let mut stopped_recording_path = None;
+        if let Some(client) = self.client.write().await.take() {
             if let Ok(rec) = client.recording().status().await
                 && rec.active
+                && let Ok(path) = client.recording().stop().await
+                && !path.is_empty()
             {
-                let _ = client.recording().stop().await;
+                stopped_recording_path = Some(PathBuf::from(path));
             }
             if let Ok(true) = client.replay_buffer().status().await {
                 let _ = client.replay_buffer().stop().await;
@@ -370,15 +438,59 @@ impl CaptureBackend for ObsBackend {
         }
 
         self.set_status(BackendStatus::Disconnected).await;
-        Ok(())
+        Ok(stopped_recording_path)
     }
 
     async fn status(&self) -> BackendStatus {
         self.status.read().await.clone()
     }
 
+    async fn sync_config(&mut self, cfg: &Config) {
+        let out_changed = self.output_dir.as_ref() != Some(&cfg.output_dir);
+        let bitrate_changed = self.config.video_bitrate_kbps != cfg.backend.obs.video_bitrate_kbps;
+        self.config = cfg.backend.obs.clone();
+        self.output_dir = Some(cfg.output_dir.clone());
+
+        if bitrate_changed
+            && let Err(err) = sync_flare_profile_video_bitrate(
+                &self.config.profile,
+                self.config.video_bitrate_kbps,
+            )
+        {
+            warn!(error = %err, "Failed to sync FlareCapture video bitrate");
+        }
+
+        if out_changed {
+            if let Err(err) = sync_flare_profile_rec_path(&self.config.profile, &cfg.output_dir) {
+                warn!(error = %err, "Failed to sync FlareCapture RecFilePath after output_dir change");
+            }
+            // If connected to our isolated FlareCapture profile, also update OBS's live RecFilePath
+            if let Some(client) = self.client.read().await.clone()
+                && let Ok(current) = client.profiles().current().await
+                && current == self.config.profile
+            {
+                let staging = cfg
+                    .output_dir
+                    .join("_staging")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if let Err(err) = client
+                    .profiles()
+                    .set_parameter(SetParameter {
+                        category: "AdvOut",
+                        name: "RecFilePath",
+                        value: Some(&staging),
+                    })
+                    .await
+                {
+                    warn!(error = %err, "Failed to live-update OBS RecFilePath");
+                }
+            }
+        }
+    }
+
     async fn set_replay_buffer(&mut self, enabled: bool) -> Result<(), BackendError> {
-        let client = self.require_client()?;
+        let client = self.require_client().await?;
         if enabled {
             client
                 .replay_buffer()
@@ -404,8 +516,20 @@ impl CaptureBackend for ObsBackend {
             warn!(error = %err, "Failed to update FlareCapture basic.ini replay duration");
         }
 
-        // If OBS is currently connected, live-update AdvOut profile parameters and cycle the replay buffer
-        if let Some(client) = self.client.clone() {
+        // If OBS is currently connected to our isolated FlareCapture profile, live-update AdvOut
+        // profile parameters and cleanly cycle the replay buffer.
+        if let Some(client) = self.client.read().await.clone() {
+            if let Ok(current) = client.profiles().current().await
+                && current != self.config.profile
+            {
+                warn!(
+                    active_profile = %current,
+                    expected_profile = %self.config.profile,
+                    "Skipping live SetProfileParameter because OBS is on a non-Flare profile"
+                );
+                return Ok(());
+            }
+
             let secs_str = clamped.to_string();
             let ram_str = ram_mb.to_string();
 
@@ -432,12 +556,43 @@ impl CaptureBackend for ObsBackend {
             let was_active = client.replay_buffer().status().await.unwrap_or(false);
             if was_active {
                 let _ = client.replay_buffer().stop().await;
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                client
-                    .replay_buffer()
-                    .start()
-                    .await
-                    .map_err(|e| BackendError::Communication(e.to_string()))?;
+                // Wait for OBS to finish stopping the replay buffer (draining thousands of frames
+                // can take >1s), then pause briefly so OBS finishes tearing down the output before
+                // StartReplayBuffer is sent.
+                for _ in 0..50 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if !client.replay_buffer().status().await.unwrap_or(false) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+
+                // Retry StartReplayBuffer and verify OBS actually entered the active state
+                // (OBS can silently drop a StartReplayBuffer sent right on the Stopping edge).
+                let mut restarted = false;
+                let mut last_err = None;
+                for _ in 0..6 {
+                    match client.replay_buffer().start().await {
+                        Ok(()) => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            if client.replay_buffer().status().await.unwrap_or(false) {
+                                restarted = true;
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            last_err = Some(err.to_string());
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    }
+                }
+                if !restarted {
+                    let detail = last_err.unwrap_or_else(|| {
+                        "OBS accepted StartReplayBuffer but replay buffer did not become active"
+                            .to_string()
+                    });
+                    return Err(BackendError::Communication(detail));
+                }
             }
 
             info!(
@@ -452,7 +607,7 @@ impl CaptureBackend for ObsBackend {
     }
 
     async fn save_replay(&mut self) -> Result<(), BackendError> {
-        let client = self.require_client()?;
+        let client = self.require_client().await?;
         client
             .replay_buffer()
             .save()
@@ -462,7 +617,7 @@ impl CaptureBackend for ObsBackend {
     }
 
     async fn start_recording(&mut self) -> Result<(), BackendError> {
-        let client = self.require_client()?;
+        let client = self.require_client().await?;
         client
             .recording()
             .start()
@@ -472,7 +627,7 @@ impl CaptureBackend for ObsBackend {
     }
 
     async fn stop_recording(&mut self) -> Result<(), BackendError> {
-        let client = self.require_client()?;
+        let client = self.require_client().await?;
         client
             .recording()
             .stop()
@@ -482,7 +637,7 @@ impl CaptureBackend for ObsBackend {
     }
 
     async fn take_screenshot(&mut self, target_path: &Path) -> Result<PathBuf, BackendError> {
-        let client = self.require_client()?;
+        let client = self.require_client().await?;
         if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| BackendError::Communication(e.to_string()))?;

@@ -186,6 +186,7 @@ impl FlareDashboardApp {
             .name("flare-ui-ipc-reader".to_string())
             .spawn(move || {
                 let stdin = io::stdin();
+                let mut saw_shutdown = false;
                 for line in stdin.lock().lines().map_while(Result::ok) {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
@@ -194,13 +195,20 @@ impl FlareDashboardApp {
                     if let Ok(msg) = serde_json::from_str::<HostToUiMessage>(trimmed) {
                         let is_shutdown = matches!(msg, HostToUiMessage::Shutdown);
                         if tx.send(msg).is_err() {
-                            break;
+                            return;
                         }
                         ctx.request_repaint();
                         if is_shutdown {
+                            saw_shutdown = true;
                             break;
                         }
                     }
+                }
+                // If the host tray daemon closed stdin or crashed, close the dashboard
+                // cleanly instead of leaving an orphaned window behind.
+                if !saw_shutdown {
+                    let _ = tx.send(HostToUiMessage::Shutdown);
+                    ctx.request_repaint();
                 }
             })
             .ok();
@@ -995,7 +1003,7 @@ impl FlareDashboardApp {
                                 .suffix(" ms")
                                 .step_by(50.0),
                         );
-                        if resp.changed() {
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                             config_changed = true;
                         }
                     });
@@ -1234,6 +1242,8 @@ impl FlareDashboardApp {
                         );
                         if resp.changed() {
                             self.state.config.on_demand.standby_timeout_secs = secs as u64;
+                        }
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                             config_changed = true;
                         }
                     });
@@ -1318,7 +1328,7 @@ impl FlareDashboardApp {
                         let resp = ui.add(
                             Slider::new(&mut self.state.config.screenshots.quality, 40..=100),
                         );
-                        if resp.changed() {
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                             config_changed = true;
                         }
                     });
@@ -1329,7 +1339,7 @@ impl FlareDashboardApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let resp =
                             ui.add(Slider::new(&mut self.state.config.screenshots.speed, 1..=10));
-                        if resp.changed() {
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                             config_changed = true;
                         }
                     });
@@ -1342,7 +1352,7 @@ impl FlareDashboardApp {
                             .selectable_label(
                                 self.state.config.screenshots.chroma_subsampling
                                     == ChromaSubsampling::Cs444,
-                                "4:4:4 (Sharpest Text)",
+                                "4:4:4 (Best Quality)",
                             )
                             .clicked()
                         {
@@ -1354,7 +1364,7 @@ impl FlareDashboardApp {
                             .selectable_label(
                                 self.state.config.screenshots.chroma_subsampling
                                     == ChromaSubsampling::Cs420,
-                                "4:2:0 (Best Compatibility)",
+                                "4:2:0 (Smaller / Universal)",
                             )
                             .clicked()
                         {
@@ -1465,6 +1475,44 @@ impl FlareDashboardApp {
                             config_changed = true;
                         }
                     }
+                });
+
+                ui.add_space(8.0);
+
+                // Video target bitrate / file-size slider (default 6500 kbps ≈ 50 MB/min)
+                let cur_kbps = self.state.config.backend.obs.video_bitrate_kbps;
+                let est_mb_per_min = ((cur_kbps + 192) as f32 * 60.0) / 8192.0;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Video Bitrate: {} kbps (≈ {:.0} MB/min)",
+                                cur_kbps, est_mb_per_min
+                            ))
+                            .size(13.5)
+                            .strong(),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "VBR Quality preset · applies next time OBS launches / cycles Standby",
+                            )
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let resp = ui.add(
+                            Slider::new(
+                                &mut self.state.config.backend.obs.video_bitrate_kbps,
+                                2000..=30_000,
+                            )
+                            .step_by(500.0)
+                            .suffix(" kbps"),
+                        );
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            config_changed = true;
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);

@@ -83,11 +83,11 @@ pub struct NotificationConfig {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum ChromaSubsampling {
-    /// 4:2:0 (AV1 Profile 0) — best compatibility with Windows 11 Photos, Explorer thumbnails, and browsers.
-    #[default]
+    /// 4:2:0 (AV1 Profile 0) — smaller files & widest web/browser compatibility.
     #[serde(rename = "420")]
     Cs420,
-    /// 4:4:4 (AV1 Profile 1) — full-resolution chroma for ultra-sharp text/HUDs.
+    /// 4:4:4 (AV1 Profile 1) — full-resolution chroma for max quality & razor-sharp text/HUDs.
+    #[default]
     #[serde(rename = "444")]
     Cs444,
 }
@@ -97,11 +97,11 @@ pub enum ChromaSubsampling {
 pub struct ScreenshotConfig {
     /// Use native Windows Graphics Capture -> 10-bit HDR / SDR AVIF encoder (0% idle overhead).
     pub native_hdr_avif: bool,
-    /// Visual quality (1..=100, higher = better quality & larger file). Default: 85.
+    /// Visual quality (1..=100, higher = better quality & larger file). Default: 98 (~1–5 MB for rich games).
     pub quality: u8,
     /// AV1 encoder speed preset (1 = slowest/smallest, 10 = fastest). Default: 6.
     pub speed: u8,
-    /// Chroma subsampling ("420" or "444"). Default: "420".
+    /// Chroma subsampling ("420" or "444"). Default: "444".
     pub chroma_subsampling: ChromaSubsampling,
     /// Include the mouse cursor in native screenshots. Default: false.
     pub capture_cursor: bool,
@@ -160,8 +160,10 @@ pub struct ObsConfig {
     pub auto_start_replay_buffer: bool,
     /// Shut down OBS cleanly on Flare exit if Flare launched it.
     pub stop_obs_on_exit: bool,
-    /// Expected replay buffer duration in seconds (informational; configured in OBS profile).
+    /// Expected replay buffer duration in seconds (15s–15m, synced live to OBS profile).
     pub replay_buffer_seconds: u32,
+    /// Target video bitrate in kbps (default: 6500 kbps ≈ 50 MB/min including 192 kbps audio).
+    pub video_bitrate_kbps: u32,
     /// Automatically sync the isolated `FlareCapture` OBS profile between HDR (`P010` / `2100PQ`)
     /// and SDR (`NV12` / `709`) to match Windows' active display mode before launching OBS.
     pub auto_match_display_hdr: bool,
@@ -227,9 +229,9 @@ impl Default for ScreenshotConfig {
     fn default() -> Self {
         Self {
             native_hdr_avif: true,
-            quality: 85,
+            quality: 98,
             speed: 6,
-            chroma_subsampling: ChromaSubsampling::Cs420,
+            chroma_subsampling: ChromaSubsampling::Cs444,
             capture_cursor: false,
             fallback_to_backend: true,
         }
@@ -249,6 +251,7 @@ impl Default for ObsConfig {
             auto_start_replay_buffer: true,
             stop_obs_on_exit: true,
             replay_buffer_seconds: 30,
+            video_bitrate_kbps: 6500,
             auto_match_display_hdr: true,
             auto_reconnect: true,
         }
@@ -294,6 +297,8 @@ impl Config {
     pub fn normalize(&mut self) {
         self.backend.obs.replay_buffer_seconds =
             clamp_replay_buffer_seconds(self.backend.obs.replay_buffer_seconds);
+        self.backend.obs.video_bitrate_kbps =
+            self.backend.obs.video_bitrate_kbps.clamp(1000, 100_000);
         self.xbox_share.long_press_ms = self.xbox_share.long_press_ms.clamp(250, 1500);
         self.screenshots.quality = self.screenshots.quality.clamp(1, 100);
         self.screenshots.speed = self.screenshots.speed.clamp(1, 10);
@@ -334,8 +339,10 @@ mod tests {
         assert!(parsed.screenshots.native_hdr_avif);
         assert_eq!(
             parsed.screenshots.chroma_subsampling,
-            ChromaSubsampling::Cs420
+            ChromaSubsampling::Cs444
         );
+        assert_eq!(parsed.screenshots.quality, 98);
+        assert_eq!(parsed.backend.obs.video_bitrate_kbps, 6500);
     }
 
     #[test]

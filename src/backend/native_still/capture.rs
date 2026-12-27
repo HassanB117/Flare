@@ -18,7 +18,10 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
@@ -67,8 +70,29 @@ impl Drop for WinRtGuard {
 
 /// Captures a single frame from `hmonitor` using Windows Graphics Capture.
 ///
-/// Must be called from a background worker thread (never the Win32 UI thread).
+/// Spawns a dedicated fresh OS thread so WinRT MTA initialization (`RO_INIT_MULTITHREADED`)
+/// never collides with STA threads in Tokio's blocking pool (e.g. after toast/shell calls).
 pub fn capture_monitor_frame(
+    hmonitor: HMONITOR,
+    hdr: bool,
+    capture_cursor: bool,
+) -> Result<CapturedFrame> {
+    let raw_hmonitor = hmonitor.0 as isize;
+    let handle = std::thread::Builder::new()
+        .name("flare-wgc-capture".to_string())
+        .spawn(move || {
+            let mon = HMONITOR(raw_hmonitor as *mut core::ffi::c_void);
+            capture_monitor_frame_on_mta_thread(mon, hdr, capture_cursor)
+        })
+        .context("failed to spawn dedicated WGC capture thread")?;
+
+    match handle.join() {
+        Ok(res) => res,
+        Err(_) => bail!("WGC capture thread panicked"),
+    }
+}
+
+fn capture_monitor_frame_on_mta_thread(
     hmonitor: HMONITOR,
     hdr: bool,
     capture_cursor: bool,
@@ -172,6 +196,14 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
 
     let device = device.context("D3D11CreateDevice returned null device")?;
     let context = context.context("D3D11CreateDevice returned null immediate context")?;
+
+    // Free-threaded WGC accesses the shared D3D11 device concurrently from a system worker thread.
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+
     Ok((device, context))
 }
 
@@ -211,8 +243,29 @@ fn read_frame_to_cpu(
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { src_tex.GetDesc(&mut desc) };
 
-    let width = desc.Width;
-    let height = desc.Height;
+    let expected_fmt = if hdr {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    } else {
+        DXGI_FORMAT_B8G8R8A8_UNORM
+    };
+    if desc.Format != expected_fmt {
+        bail!(
+            "unexpected WGC frame pixel format {:?} (expected {:?})",
+            desc.Format,
+            expected_fmt
+        );
+    }
+
+    let content_size = frame.ContentSize().ok();
+    let width = content_size
+        .map(|s| (s.Width.max(1) as u32).min(desc.Width))
+        .unwrap_or(desc.Width);
+    let height = content_size
+        .map(|s| (s.Height.max(1) as u32).min(desc.Height))
+        .unwrap_or(desc.Height);
+    if width == 0 || height == 0 {
+        bail!("WGC frame had zero dimensions ({width}x{height})");
+    }
 
     let mut staging_desc = desc;
     staging_desc.Usage = D3D11_USAGE_STAGING;
@@ -239,11 +292,34 @@ fn read_frame_to_cpu(
             .context("failed to map D3D11 staging texture for CPU read")?;
     }
 
+    struct UnmapGuard<'a> {
+        context: &'a ID3D11DeviceContext,
+        tex: &'a ID3D11Texture2D,
+    }
+    impl Drop for UnmapGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                self.context.Unmap(self.tex, 0);
+            }
+        }
+    }
+    let _unmap = UnmapGuard {
+        context,
+        tex: &staging_tex,
+    };
+
+    if mapped.pData.is_null() {
+        bail!("D3D11 Map returned null data pointer");
+    }
+
     let row_pitch = mapped.RowPitch as usize;
     let src_ptr = mapped.pData as *const u8;
 
     let pixels = if hdr {
         let row_bytes = (width as usize) * 8; // 4 x u16 per pixel
+        if row_pitch < row_bytes {
+            bail!("D3D11 staging RowPitch ({row_pitch}) smaller than row size ({row_bytes})");
+        }
         let mut out = vec![0u16; (width as usize) * (height as usize) * 4];
         unsafe {
             for y in 0..(height as usize) {
@@ -255,6 +331,9 @@ fn read_frame_to_cpu(
         CapturedPixels::Rgba16Float(out)
     } else {
         let row_bytes = (width as usize) * 4; // 4 x u8 per pixel
+        if row_pitch < row_bytes {
+            bail!("D3D11 staging RowPitch ({row_pitch}) smaller than row size ({row_bytes})");
+        }
         let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
         unsafe {
             for y in 0..(height as usize) {
@@ -266,9 +345,7 @@ fn read_frame_to_cpu(
         CapturedPixels::Bgra8Srgb(out)
     };
 
-    unsafe {
-        context.Unmap(&staging_tex, 0);
-    }
+    drop(_unmap);
 
     Ok(CapturedFrame {
         width,

@@ -149,36 +149,41 @@ pub fn detect_fullscreen_game_for_hwnd(
 
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-        let exe_name = get_window_exe_name(hwnd)?;
+        let exe_name = get_window_exe_name(hwnd);
 
-        if matches_extra_game_exe(&exe_name, extra_game_exes) {
-            return Some(resolve_window_display_name(hwnd, &exe_name));
+        if let Some(ref exe) = exe_name {
+            if matches_extra_game_exe(exe, extra_game_exes) {
+                return Some(resolve_window_display_name(hwnd, Some(exe)));
+            }
+            if is_excluded_non_game_exe(exe) {
+                return None;
+            }
         }
 
-        if is_excluded_non_game_exe(&exe_name) {
-            return None;
-        }
-
+        // Even when kernel anti-cheat blocks OpenProcess (exe_name == None), still allow
+        // fullscreen detection via D3D state or monitor-covering geometry + window title.
         let d3d_fullscreen = SHQueryUserNotificationState()
             .map(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
             .unwrap_or(false);
 
         if d3d_fullscreen || is_window_covering_monitor(hwnd) {
-            return Some(resolve_window_display_name(hwnd, &exe_name));
+            let name = resolve_window_display_name(hwnd, exe_name.as_deref());
+            if exe_name.is_some() || name != FALLBACK_GAME_NAME {
+                return Some(name);
+            }
         }
 
         None
     }
 }
 
-unsafe fn resolve_window_display_name(hwnd: HWND, exe_name: &str) -> String {
+unsafe fn resolve_window_display_name(hwnd: HWND, exe_name: Option<&str>) -> String {
     let title = unsafe { get_window_title(hwnd) };
     if !title.is_empty() && !title.eq_ignore_ascii_case("Program Manager") {
         return sanitize_game_name(&title);
     }
-    Path::new(exe_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
+    exe_name
+        .and_then(|exe| Path::new(exe).file_stem().and_then(|s| s.to_str()))
         .map(sanitize_game_name)
         .unwrap_or_else(|| FALLBACK_GAME_NAME.to_string())
 }
@@ -245,12 +250,13 @@ pub fn sanitize_game_name(raw: &str) -> String {
         .collect();
 
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim_matches(|c| c == '.' || c == ' ');
+    let truncated: String = collapsed.chars().take(64).collect();
+    let trimmed = truncated.trim_matches(|c| c == '.' || c == ' ');
 
     if trimmed.is_empty() {
         FALLBACK_GAME_NAME.to_string()
     } else {
-        trimmed.chars().take(64).collect()
+        trimmed.to_string()
     }
 }
 

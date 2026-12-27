@@ -6,6 +6,8 @@
 
 use std::env;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -66,6 +68,7 @@ pub enum UiToHostMessage {
 /// Host-side handle managing the optional running `flare.exe --dashboard` child process.
 pub struct DashboardProcessHandle {
     tx: mpsc::UnboundedSender<HostToUiMessage>,
+    alive: Arc<AtomicBool>,
 }
 
 impl DashboardProcessHandle {
@@ -94,35 +97,56 @@ impl DashboardProcessHandle {
             .context("dashboard child stdout pipe unavailable")?;
 
         let (tx, mut rx) = mpsc::unbounded_channel::<HostToUiMessage>();
+        let alive = Arc::new(AtomicBool::new(true));
         let _ = tx.send(HostToUiMessage::Snapshot(Box::new(initial_snapshot)));
 
-        // Writer task: streams JSON lines into child stdin
+        // Writer + process-lifecycle task: streams JSON lines into child stdin and
+        // immediately notices when the user closes the dashboard window (`child.wait()`).
+        let writer_alive = alive.clone();
         tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                let is_shutdown = matches!(msg, HostToUiMessage::Shutdown);
-                match serde_json::to_string(&msg) {
-                    Ok(mut line) => {
-                        line.push('\n');
-                        if child_stdin.write_all(line.as_bytes()).await.is_err()
-                            || child_stdin.flush().await.is_err()
-                        {
+            let mut exited_early = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = child.wait() => {
+                        exited_early = true;
+                        break;
+                    }
+                    maybe_msg = rx.recv() => {
+                        let Some(msg) = maybe_msg else {
+                            break;
+                        };
+                        let is_shutdown = matches!(msg, HostToUiMessage::Shutdown);
+                        match serde_json::to_string(&msg) {
+                            Ok(mut line) => {
+                                line.push('\n');
+                                if child_stdin.write_all(line.as_bytes()).await.is_err()
+                                    || child_stdin.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "Failed to serialize HostToUiMessage");
+                            }
+                        }
+                        if is_shutdown {
                             break;
                         }
                     }
-                    Err(err) => {
-                        warn!(error = %err, "Failed to serialize HostToUiMessage");
-                    }
-                }
-                if is_shutdown {
-                    break;
                 }
             }
+            writer_alive.store(false, Ordering::Release);
+            drop(rx);
             drop(child_stdin);
-            let _ = child.wait().await;
+            if !exited_early {
+                let _ = child.wait().await;
+            }
             debug!("Dashboard UI child process exited cleanly");
         });
 
         // Reader task: receives JSON-line commands from child stdout
+        let reader_alive = alive.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(child_stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
@@ -137,17 +161,21 @@ impl DashboardProcessHandle {
                     }
                 }
             }
+            reader_alive.store(false, Ordering::Release);
             info!("Dashboard UI closed");
         });
 
-        Ok(Self { tx })
+        Ok(Self { tx, alive })
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.tx.is_closed()
+        self.alive.load(Ordering::Acquire) && !self.tx.is_closed()
     }
 
     pub fn send(&self, msg: HostToUiMessage) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
         self.tx.send(msg).is_ok()
     }
 }

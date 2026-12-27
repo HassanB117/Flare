@@ -17,6 +17,10 @@ pub struct YuvPlanar10 {
     pub cr: Vec<u16>,
     pub chroma_width: usize,
     pub chroma_height: usize,
+    /// Peak pixel luminance in cd/m² (nits) for HDR `clli` (MaxCLL) metadata.
+    pub max_cll: u16,
+    /// Frame-average pixel luminance in cd/m² (nits) for HDR `clli` (MaxFALL) metadata.
+    pub max_fall: u16,
 }
 
 /// Full-range 8-bit YCbCr planar frame (values in `0..=255`), ready for `rav1e`.
@@ -188,7 +192,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
         .unwrap_or(4)
         .min(16);
 
-    match subsampling {
+    let (max_nits, sum_nits): (f32, f64) = match subsampling {
         ChromaSubsampling::Cs444 => {
             let rows_per_chunk = height.div_ceil(workers).max(1);
             std::thread::scope(|s| {
@@ -196,6 +200,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                 let mut cb_rest = cb_plane.as_mut_slice();
                 let mut cr_rest = cr_plane.as_mut_slice();
                 let mut row_start = 0;
+                let mut handles = Vec::new();
 
                 while row_start < height {
                     let row_end = (row_start + rows_per_chunk).min(height);
@@ -210,13 +215,23 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                     cr_rest = cr_next;
 
                     let src_chunk = &rgba16f[row_start * width * 4..row_end * width * 4];
-                    s.spawn(move || {
+                    handles.push(s.spawn(move || {
+                        let mut local_max: f32 = 0.0;
+                        let mut local_sum: f64 = 0.0;
                         for idx in 0..pix_count {
                             let base = idx * 4;
                             let r = lut[src_chunk[base] as usize];
                             let g = lut[src_chunk[base + 1] as usize];
                             let b = lut[src_chunk[base + 2] as usize];
                             let lin = scrgb_to_bt2020_linear(r, g, b);
+                            let px_max = lin[0].max(lin[1]).max(lin[2]) * 80.0;
+                            if px_max > local_max {
+                                local_max = px_max;
+                            }
+                            local_sum += (0.2627 * lin[0] as f64
+                                + 0.6780 * lin[1] as f64
+                                + 0.0593 * lin[2] as f64)
+                                * 80.0;
                             let pr = scrgb_linear_to_pq(lin[0]);
                             let pg = scrgb_linear_to_pq(lin[1]);
                             let pb = scrgb_linear_to_pq(lin[2]);
@@ -225,11 +240,24 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                             cb_chunk[idx] = cb;
                             cr_chunk[idx] = cr;
                         }
-                    });
+                        (local_max, local_sum)
+                    }));
 
                     row_start = row_end;
                 }
-            });
+
+                let mut out_max: f32 = 0.0;
+                let mut out_sum: f64 = 0.0;
+                for h in handles {
+                    if let Ok((m, sum)) = h.join() {
+                        if m > out_max {
+                            out_max = m;
+                        }
+                        out_sum += sum;
+                    }
+                }
+                (out_max, out_sum)
+            })
         }
         ChromaSubsampling::Cs420 => {
             // Process pairs of rows (2 luma rows -> 1 chroma row) in parallel across cores
@@ -239,6 +267,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                 let mut cb_rest = cb_plane.as_mut_slice();
                 let mut cr_rest = cr_plane.as_mut_slice();
                 let mut cy_start = 0;
+                let mut handles = Vec::new();
 
                 while cy_start < chroma_height {
                     let cy_end = (cy_start + chroma_rows_per_chunk).min(chroma_height);
@@ -256,17 +285,30 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
 
                     let src_chunk = &rgba16f[luma_row_start * width * 4..luma_row_end * width * 4];
 
-                    s.spawn(move || {
-                        let decode_pq = |src: &[u16], offset: usize| -> (u16, u16, u16) {
-                            let r = lut[src[offset] as usize];
-                            let g = lut[src[offset + 1] as usize];
-                            let b = lut[src[offset + 2] as usize];
-                            let lin = scrgb_to_bt2020_linear(r, g, b);
-                            let pr = scrgb_linear_to_pq(lin[0]);
-                            let pg = scrgb_linear_to_pq(lin[1]);
-                            let pb = scrgb_linear_to_pq(lin[2]);
-                            bt2020_rgb_to_ycbcr_10bit_full(pr, pg, pb)
-                        };
+                    handles.push(s.spawn(move || {
+                        let mut local_max: f32 = 0.0;
+                        let mut local_sum: f64 = 0.0;
+                        let mut decode_pq =
+                            |src: &[u16], offset: usize, count_stats: bool| -> (u16, u16, u16) {
+                                let r = lut[src[offset] as usize];
+                                let g = lut[src[offset + 1] as usize];
+                                let b = lut[src[offset + 2] as usize];
+                                let lin = scrgb_to_bt2020_linear(r, g, b);
+                                if count_stats {
+                                    let px_max = lin[0].max(lin[1]).max(lin[2]) * 80.0;
+                                    if px_max > local_max {
+                                        local_max = px_max;
+                                    }
+                                    local_sum += (0.2627 * lin[0] as f64
+                                        + 0.6780 * lin[1] as f64
+                                        + 0.0593 * lin[2] as f64)
+                                        * 80.0;
+                                }
+                                let pr = scrgb_linear_to_pq(lin[0]);
+                                let pg = scrgb_linear_to_pq(lin[1]);
+                                let pb = scrgb_linear_to_pq(lin[2]);
+                                bt2020_rgb_to_ycbcr_10bit_full(pr, pg, pb)
+                            };
 
                         for local_cy in 0..cy_count {
                             let r0 = local_cy * 2;
@@ -279,11 +321,11 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                 let has_x1 = x0 + 1 < width;
                                 let x1 = if has_x1 { x0 + 1 } else { x0 };
 
-                                let p00 = decode_pq(src_chunk, (r0 * width + x0) * 4);
+                                let p00 = decode_pq(src_chunk, (r0 * width + x0) * 4, true);
                                 y_chunk[r0 * width + x0] = p00.0;
 
                                 let p01 = if has_x1 {
-                                    let p = decode_pq(src_chunk, (r0 * width + x1) * 4);
+                                    let p = decode_pq(src_chunk, (r0 * width + x1) * 4, true);
                                     y_chunk[r0 * width + x1] = p.0;
                                     p
                                 } else {
@@ -291,7 +333,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                 };
 
                                 let p10 = if has_r1 {
-                                    let p = decode_pq(src_chunk, (r1 * width + x0) * 4);
+                                    let p = decode_pq(src_chunk, (r1 * width + x0) * 4, true);
                                     y_chunk[r1 * width + x0] = p.0;
                                     p
                                 } else {
@@ -299,7 +341,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                 };
 
                                 let p11 = if has_r1 && has_x1 {
-                                    let p = decode_pq(src_chunk, (r1 * width + x1) * 4);
+                                    let p = decode_pq(src_chunk, (r1 * width + x1) * 4, true);
                                     y_chunk[r1 * width + x1] = p.0;
                                     p
                                 } else if has_r1 {
@@ -324,13 +366,30 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                     as u16;
                             }
                         }
-                    });
+                        (local_max, local_sum)
+                    }));
 
                     cy_start = cy_end;
                 }
-            });
+
+                let mut out_max: f32 = 0.0;
+                let mut out_sum: f64 = 0.0;
+                for h in handles {
+                    if let Ok((m, sum)) = h.join() {
+                        if m > out_max {
+                            out_max = m;
+                        }
+                        out_sum += sum;
+                    }
+                }
+                (out_max, out_sum)
+            })
         }
-    }
+    };
+
+    let pixel_count = (width * height).max(1) as f64;
+    let max_cll = max_nits.round().clamp(0.0, 10_000.0) as u16;
+    let max_fall = (sum_nits / pixel_count).round().clamp(0.0, max_cll as f64) as u16;
 
     YuvPlanar10 {
         width,
@@ -341,6 +400,8 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
         cr: cr_plane,
         chroma_width,
         chroma_height,
+        max_cll,
+        max_fall,
     }
 }
 

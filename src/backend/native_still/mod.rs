@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use tracing::info;
+use tracing::{info, warn};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::backend::native_still::capture::{CapturedFrame, CapturedPixels, capture_monitor_frame};
@@ -58,16 +58,33 @@ pub fn capture_native_frame(
     let t0 = Instant::now();
     let monitor = query_target_monitor(foreground_hwnd);
 
-    let frame = capture_monitor_frame(monitor.hmonitor, monitor.hdr_enabled, capture_cursor)
-        .with_context(|| {
-            format!(
-                "WGC frame capture failed on monitor '{}' (hdr={}, bpc={}, flags={:#x})",
-                monitor.device_name,
-                monitor.hdr_enabled,
-                monitor.bits_per_channel,
-                monitor.raw_color_flags
-            )
-        })?;
+    let frame = match capture_monitor_frame(monitor.hmonitor, monitor.hdr_enabled, capture_cursor) {
+        Ok(frame) => frame,
+        Err(hdr_err) if monitor.hdr_enabled => {
+            warn!(
+                monitor = %monitor.device_name,
+                error = %hdr_err,
+                "WGC HDR FP16 capture failed; retrying in SDR BGRA8 mode"
+            );
+            capture_monitor_frame(monitor.hmonitor, false, capture_cursor).with_context(|| {
+                format!(
+                    "WGC frame capture failed on monitor '{}' (hdr_err={hdr_err:#})",
+                    monitor.device_name
+                )
+            })?
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "WGC frame capture failed on monitor '{}' (hdr={}, bpc={}, flags={:#x})",
+                    monitor.device_name,
+                    monitor.hdr_enabled,
+                    monitor.bits_per_channel,
+                    monitor.raw_color_flags
+                )
+            });
+        }
+    };
 
     Ok(PreparedNativeCapture {
         monitor_name: monitor.device_name,
@@ -118,12 +135,24 @@ pub fn encode_and_save_avif(
         })?;
     }
 
-    fs::write(target_path, &avif_bytes).with_context(|| {
+    // Write atomically via a temporary sibling file so Explorer/Photos/Dashboard never see
+    // half-written AVIF bytes.
+    let tmp_path = target_path.with_extension("avif.tmp");
+    fs::write(&tmp_path, &avif_bytes).with_context(|| {
         format!(
-            "failed to write AVIF screenshot to {}",
-            target_path.display()
+            "failed to write temporary AVIF screenshot to {}",
+            tmp_path.display()
         )
     })?;
+    if let Err(rename_err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(target_path, &avif_bytes).with_context(|| {
+            format!(
+                "failed to finalize AVIF screenshot to {} (rename error: {rename_err})",
+                target_path.display()
+            )
+        })?;
+    }
 
     let bytes_written = avif_bytes.len();
     info!(

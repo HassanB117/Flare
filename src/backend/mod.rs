@@ -57,8 +57,13 @@ pub enum BackendError {
 #[async_trait]
 pub trait CaptureBackend: Send + Sync {
     async fn start(&mut self) -> Result<(), BackendError>;
-    async fn stop(&mut self) -> Result<(), BackendError>;
+    /// Stops the capture backend cleanly. If an active recording was stopped during teardown,
+    /// returns its staged file path so the controller can still organize it.
+    async fn stop(&mut self) -> Result<Option<PathBuf>, BackendError>;
     async fn status(&self) -> BackendStatus;
+
+    /// Applies updated runtime configuration (e.g. Dashboard edits, Reload Config, or OBS Setup).
+    async fn sync_config(&mut self, _cfg: &crate::config::Config) {}
 
     async fn set_replay_buffer(&mut self, enabled: bool) -> Result<(), BackendError>;
     async fn set_replay_buffer_duration(&mut self, seconds: u32) -> Result<(), BackendError>;

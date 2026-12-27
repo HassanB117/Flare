@@ -6,11 +6,27 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+
+const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2_TYPE: i32 = 15;
+const DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR: u32 = 2;
+
+/// Win32 SDK 26100+ `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` layout (`wingdi.h`).
+#[repr(C)]
+#[derive(Default)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: u32,
+    bits_per_color_channel: u32,
+    active_color_mode: u32,
+}
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromWindow,
@@ -106,6 +122,99 @@ pub fn query_target_monitor(foreground_hwnd: isize) -> TargetMonitor {
     }
 }
 
+/// Queries active DisplayConfig paths with Microsoft-recommended retry on
+/// `ERROR_INSUFFICIENT_BUFFER` (guards against topology races during `WM_DISPLAYCHANGE`).
+unsafe fn query_active_display_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
+    for _ in 0..4 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let status = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("GetDisplayConfigBufferSizes failed ({status:?})"));
+        }
+
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!("QueryDisplayConfig failed ({status:?})"));
+        }
+
+        paths.truncate(path_count as usize);
+        return Ok(paths);
+    }
+
+    Err("QueryDisplayConfig repeatedly returned ERROR_INSUFFICIENT_BUFFER".to_string())
+}
+
+/// Resolves the primary monitor's Windows DisplayConfig device interface path
+/// (e.g. `\\?\DISPLAY#...#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}`), which OBS Studio 31+
+/// requires in `monitor_capture.settings.monitor_id` to capture WGC frames instead of black.
+pub fn query_primary_monitor_device_path() -> Option<String> {
+    unsafe {
+        let hmonitor = MonitorFromWindow(HWND(core::ptr::null_mut()), MONITOR_DEFAULTTOPRIMARY);
+        let target_gdi_name = get_monitor_device_name(hmonitor).unwrap_or_default();
+        let paths = query_active_display_paths().ok()?;
+
+        for path in &paths {
+            let mut source_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source_name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source_name.header.adapterId = path.sourceInfo.adapterId;
+            source_name.header.id = path.sourceInfo.id;
+
+            if DisplayConfigGetDeviceInfo(&mut source_name.header) != ERROR_SUCCESS.0 as i32 {
+                continue;
+            }
+
+            let slen = source_name
+                .viewGdiDeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(source_name.viewGdiDeviceName.len());
+            let gdi_name = String::from_utf16_lossy(&source_name.viewGdiDeviceName[..slen]);
+
+            if !target_gdi_name.is_empty() && !gdi_name.eq_ignore_ascii_case(&target_gdi_name) {
+                continue;
+            }
+
+            let mut target_name = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target_name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            target_name.header.adapterId = path.targetInfo.adapterId;
+            target_name.header.id = path.targetInfo.id;
+
+            if DisplayConfigGetDeviceInfo(&mut target_name.header) == ERROR_SUCCESS.0 as i32 {
+                let dlen = target_name
+                    .monitorDevicePath
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(target_name.monitorDevicePath.len());
+                let device_path = String::from_utf16_lossy(&target_name.monitorDevicePath[..dlen]);
+                if !device_path.is_empty() {
+                    return Some(device_path);
+                }
+            }
+        }
+        None
+    }
+}
+
 unsafe fn get_monitor_device_name(hmonitor: HMONITOR) -> Option<String> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -122,35 +231,10 @@ unsafe fn get_monitor_device_name(hmonitor: HMONITOR) -> Option<String> {
 }
 
 /// Queries active DisplayConfig paths to find the matching GDI monitor name and inspect its
-/// Advanced Color (HDR) flags.
+/// Advanced Color (HDR) state. Prefers Windows 11 24H2+ `GET_ADVANCED_COLOR_INFO_2` to cleanly
+/// distinguish HDR from SDR Auto Color Management (WCG/ACM), falling back to v1 on older builds.
 unsafe fn query_monitor_hdr_state(target_gdi_name: &str) -> Result<(bool, u32, u32), String> {
-    let mut path_count = 0u32;
-    let mut mode_count = 0u32;
-    let status = unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-    };
-    if status != ERROR_SUCCESS {
-        return Err(format!("GetDisplayConfigBufferSizes failed ({status:?})"));
-    }
-
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-
-    let status = unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(format!("QueryDisplayConfig failed ({status:?})"));
-    }
-
-    paths.truncate(path_count as usize);
+    let paths = unsafe { query_active_display_paths() }?;
 
     for path in &paths {
         let mut source_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
@@ -173,6 +257,25 @@ unsafe fn query_monitor_hdr_state(target_gdi_name: &str) -> Result<(bool, u32, u
 
         if !target_gdi_name.is_empty() && !gdi_name.eq_ignore_ascii_case(target_gdi_name) {
             continue;
+        }
+
+        // Prefer Windows 11 24H2+ v2 API which unambiguously separates SDR / WCG (ACM) / HDR.
+        let mut color_info2 = DisplayConfigGetAdvancedColorInfo2::default();
+        color_info2.header.r#type = DISPLAYCONFIG_DEVICE_INFO_TYPE(
+            DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2_TYPE,
+        );
+        color_info2.header.size = size_of::<DisplayConfigGetAdvancedColorInfo2>() as u32;
+        color_info2.header.adapterId = path.targetInfo.adapterId;
+        color_info2.header.id = path.targetInfo.id;
+
+        if unsafe { DisplayConfigGetDeviceInfo(&mut color_info2.header) } == ERROR_SUCCESS.0 as i32
+        {
+            let hdr_active = color_info2.active_color_mode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR;
+            return Ok((
+                hdr_active,
+                color_info2.bits_per_color_channel,
+                color_info2.value,
+            ));
         }
 
         let mut color_info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();

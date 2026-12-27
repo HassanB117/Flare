@@ -5,8 +5,12 @@ mod config;
 mod core;
 mod ui;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock, mpsc as std_mpsc};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc as std_mpsc};
 
 use anyhow::{Context, Result};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
@@ -20,11 +24,14 @@ use windows::Win32::Foundation::{
     WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
-    GetMessageW, MSG, PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage,
+    GetMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage,
     WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
     WM_INPUT, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -33,7 +40,7 @@ use windows::core::{PCWSTR, w};
 use crate::backend::native_still::display::query_primary_display_summary;
 use crate::backend::obs::ObsBackend;
 use crate::backend::obs_setup::{
-    self, SetupStatus, apply_obs_setup, build_setup_plan, check_setup_status,
+    SetupStatus, apply_obs_setup, build_setup_plan, check_setup_status,
     format_confirmation_message, sync_existing_websocket_credentials,
 };
 use crate::config::Config;
@@ -48,6 +55,10 @@ use crate::ui::tray::TrayController;
 const WM_APP_UI_WAKE: u32 = WM_APP + 1;
 
 static SYSTEM_ACTION_TX: OnceLock<mpsc::UnboundedSender<FlareAction>> = OnceLock::new();
+
+thread_local! {
+    static UI_DRAIN_CALLBACK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+}
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -142,6 +153,16 @@ unsafe extern "system" fn event_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_APP_UI_WAKE {
+        UI_DRAIN_CALLBACK.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(ref mut drain) = *guard
+            {
+                drain();
+            }
+        });
+        return LRESULT(0);
+    }
     if msg == WM_DISPLAYCHANGE
         && let Some(tx) = SYSTEM_ACTION_TX.get()
     {
@@ -169,12 +190,78 @@ unsafe extern "system" fn foreground_win_event_proc(
     }
 }
 
+struct TeeLogWriter {
+    file: Arc<Mutex<File>>,
+}
+
+impl Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.write_all(buf);
+            let _ = f.flush();
+        }
+        #[cfg(debug_assertions)]
+        {
+            let _ = std::io::stderr().write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+fn log_file_path() -> Option<PathBuf> {
+    let cfg_path = Config::config_path().ok()?;
+    let dir = cfg_path.parent()?.parent()?;
+    Some(dir.join("flare.log"))
+}
+
+fn open_log_file() -> Option<Arc<Mutex<File>>> {
+    let path = log_file_path()?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > 2 * 1024 * 1024)
+        .unwrap_or(false);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(&path)
+        .ok()?;
+    Some(Arc::new(Mutex::new(file)))
+}
+
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("flare=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    if let Some(file) = open_log_file() {
+        let panic_file = file.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Ok(mut f) = panic_file.lock() {
+                let _ = writeln!(f, "PANIC: {info}");
+                let _ = f.flush();
+            }
+        }));
+        let make_writer = move || TeeLogWriter { file: file.clone() };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(make_writer)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .try_init();
+    }
 }
 
 /// Prompts the user for 1-click isolated OBS setup when `FlareCapture` is missing or requested.
@@ -238,12 +325,14 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
                     "Flare — Setup Complete",
                     &format!(
                         "Isolated '{}' profile & scene collection are ready!\n\n\
-                         Encoder: {} (10-bit HDR, CQP 20)\n\
+                         Encoder: {} (10-bit HDR, VBR {} kbps ≈ {} MB/min)\n\
                          Resolution: {}x{} (auto-synced to HDR/SDR on launch)\n\
                          Captures Folder: {}\n\n\
                          If OBS is already running, restart Flare or cycle Standby from the tray menu.",
                         plan.profile_name,
                         plan.hardware.encoder.display_name,
+                        plan.video_bitrate_kbps,
+                        ((plan.video_bitrate_kbps + 192) * 60) / 8192,
                         plan.hardware.display_width,
                         plan.hardware.display_height,
                         plan.output_dir.display(),
@@ -253,20 +342,44 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
         }
         Err(err) => {
             error!(error = %err, "Failed to apply OBS setup");
-            dialog::show_error("Flare — Setup Failed", &err.to_string());
+            let detail = format!("{err:#}");
+            let hint = if detail.to_ascii_lowercase().contains("access is denied")
+                || detail.contains("os error 5")
+            {
+                "\n\nTip: Windows Security -> Ransomware protection (Controlled Folder Access) \
+                 may be blocking Flare from writing to your Videos folder. Allow flare.exe in \
+                 Controlled Folder Access, or pick a captures folder outside Videos/Documents."
+            } else {
+                ""
+            };
+            dialog::show_error("Flare — Setup Failed", &format!("{detail}{hint}"));
         }
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
     // Dedicated on-demand Dashboard UI child process (`flare.exe --dashboard`).
     // Closing the window exits this child completely so Windows reclaims 100% of GPU/UI memory.
     if std::env::args().any(|arg| arg == "--dashboard") {
-        return ui::dashboard::run_dashboard_process();
+        if let Err(err) = ui::dashboard::run_dashboard_process() {
+            eprintln!("Flare dashboard error: {err:#}");
+        }
+        return;
+    }
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
     init_logging();
 
+    if let Err(err) = run_tray_app() {
+        error!(error = %err, "Fatal Flare startup error");
+        dialog::show_error("Flare — Startup Error", &format!("{err:#}"));
+    }
+}
+
+fn run_tray_app() -> Result<()> {
     let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
         dialog::show_info("Flare", "Flare is already running in your system tray.");
         return Ok(());
@@ -283,7 +396,6 @@ fn main() -> Result<()> {
         "Starting Flare"
     );
 
-    let main_thread_id = unsafe { GetCurrentThreadId() };
     let (action_tx, action_rx) = mpsc::unbounded_channel::<FlareAction>();
     let _ = SYSTEM_ACTION_TX.set(action_tx.clone());
     let (ui_tx, ui_rx) = std_mpsc::channel::<UiCommand>();
@@ -306,8 +418,12 @@ fn main() -> Result<()> {
     let mut hotkey_registry = HotkeyRegistry::new(hotkey_map.clone())?;
     hotkey_registry.apply_config(&cfg.hotkeys)?;
 
-    // Hidden top-level window for WM_DISPLAYCHANGE + WM_INPUT (Raw Input Xbox Share HID)
+    // Hidden top-level window for WM_DISPLAYCHANGE + WM_INPUT + WM_APP_UI_WAKE
     let event_window = HiddenEventWindow::create();
+    let wake_hwnd_raw: isize = event_window
+        .as_ref()
+        .map(|w| w.hwnd().0 as isize)
+        .unwrap_or(0);
     {
         let tx = action_tx.clone();
         xbox_share::install_edge_callback(move |edge| {
@@ -380,16 +496,62 @@ fn main() -> Result<()> {
         }));
     }
 
-    // Wake Win32 GetMessageW immediately whenever the async controller has a UI command
+    // Wake hidden event window via PostMessageW (never dropped during modal tray menus/dialogs!)
     let ui_tx_locked = std::sync::Mutex::new(ui_tx);
     let ui_dispatch: Box<dyn Fn(UiCommand) + Send + Sync> = Box::new(move |cmd| {
         if let Ok(guard) = ui_tx_locked.lock()
             && guard.send(cmd).is_ok()
+            && wake_hwnd_raw != 0
         {
             unsafe {
-                let _ = PostThreadMessageW(main_thread_id, WM_APP_UI_WAKE, WPARAM(0), LPARAM(0));
+                let hwnd = HWND(wake_hwnd_raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(Some(hwnd), WM_APP_UI_WAKE, WPARAM(0), LPARAM(0));
             }
         }
+    });
+
+    // Install UI-thread drain callback invoked directly by event_wnd_proc on WM_APP_UI_WAKE
+    let setup_action_tx = action_tx.clone();
+    UI_DRAIN_CALLBACK.with(move |slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            while let Ok(cmd) = ui_rx.try_recv() {
+                match cmd {
+                    UiCommand::UpdateStatus(status) => {
+                        tray.update_status(&status);
+                    }
+                    UiCommand::UpdateDisplay(display) => {
+                        tray.update_display(&display);
+                    }
+                    UiCommand::UpdateIdleMode(mode) => {
+                        tray.update_idle_mode(mode);
+                    }
+                    UiCommand::UpdateAutoStart(enabled) => {
+                        tray.update_autostart(enabled);
+                    }
+                    UiCommand::UpdateGameBarOverride(overridden) => {
+                        tray.update_gamebar_override(overridden);
+                    }
+                    UiCommand::UpdateReplayDuration(secs) => {
+                        tray.update_replay_duration(secs);
+                    }
+                    UiCommand::UpdateHotkeys(new_hotkeys) => {
+                        if let Err(err) = hotkey_registry.apply_config(&new_hotkeys) {
+                            warn!(error = %err, "Failed to update global hotkeys");
+                        }
+                        tray.update_hotkeys(new_hotkeys);
+                    }
+                    UiCommand::RunBackendSetupPrompt => {
+                        if let Ok(mut fresh_cfg) = Config::load_or_create() {
+                            run_one_click_obs_setup(&mut fresh_cfg, true);
+                            let _ = setup_action_tx.send(FlareAction::ReloadConfig);
+                        }
+                    }
+                    UiCommand::Quit => unsafe {
+                        PostQuitMessage(0);
+                    },
+                }
+            }
+        }));
     });
 
     // Dedicated lightweight Tokio runtime (2 worker threads) for CoreController + ObsBackend
@@ -405,7 +567,10 @@ fn main() -> Result<()> {
                 .expect("failed to build Tokio runtime");
 
             rt.block_on(async move {
-                let backend = Box::new(ObsBackend::new(controller_cfg.backend.obs.clone()));
+                let backend = Box::new(
+                    ObsBackend::new(controller_cfg.backend.obs.clone())
+                        .with_output_dir(controller_cfg.output_dir.clone()),
+                );
                 let controller = CoreController::new(
                     controller_cfg,
                     backend,
@@ -421,55 +586,19 @@ fn main() -> Result<()> {
     // Pure native Win32 message loop — blocks in kernel at ~0% CPU until an event arrives
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_APP_UI_WAKE {
-                while let Ok(cmd) = ui_rx.try_recv() {
-                    match cmd {
-                        UiCommand::UpdateStatus(status) => {
-                            tray.update_status(&status);
-                        }
-                        UiCommand::UpdateDisplay(display) => {
-                            tray.update_display(&display);
-                        }
-                        UiCommand::UpdateIdleMode(mode) => {
-                            tray.update_idle_mode(mode);
-                        }
-                        UiCommand::UpdateAutoStart(enabled) => {
-                            tray.update_autostart(enabled);
-                        }
-                        UiCommand::UpdateGameBarOverride(overridden) => {
-                            tray.update_gamebar_override(overridden);
-                        }
-                        UiCommand::UpdateReplayDuration(secs) => {
-                            tray.update_replay_duration(secs);
-                        }
-                        UiCommand::UpdateHotkeys(new_hotkeys) => {
-                            if let Err(err) = hotkey_registry.apply_config(&new_hotkeys) {
-                                warn!(error = %err, "Failed to update global hotkeys");
-                            }
-                            tray.update_hotkeys(new_hotkeys);
-                        }
-                        UiCommand::RunBackendSetupPrompt => {
-                            if let Ok(mut fresh_cfg) = Config::load_or_create() {
-                                run_one_click_obs_setup(&mut fresh_cfg, true);
-                                let _ = obs_setup::check_setup_status(&fresh_cfg.backend.obs);
-                            }
-                        }
-                        UiCommand::Quit => {
-                            PostQuitMessage(0);
-                        }
-                    }
-                }
-                continue;
-            }
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
 
-    // Ensure controller shuts down cleanly if WM_QUIT arrived externally
+    // Ensure controller shuts down cleanly before tearing down UI thread resources
     let _ = action_tx.send(FlareAction::Quit);
     let _ = backend_thread.join();
+
+    UI_DRAIN_CALLBACK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
 
     info!("Flare exited cleanly");
     Ok(())

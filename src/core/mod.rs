@@ -7,10 +7,11 @@ pub mod xbox_share;
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -25,7 +26,7 @@ use crate::backend::obs_setup::{SetupStatus, check_setup_status};
 use crate::backend::{BackendEvent, BackendStatus, CaptureBackend};
 use crate::config::{Config, HotkeyConfig, IdleMode, format_replay_duration};
 use crate::core::active_game::{detect_active_game, detect_fullscreen_game_for_hwnd};
-use crate::core::organizer::{build_capture_path, organize_capture_async};
+use crate::core::organizer::{build_capture_path, organize_capture_async, reserve_capture_path};
 use crate::core::xbox_share::XboxShareRuntimeStatus;
 use crate::ui::ipc::{
     DashboardProcessHandle, DashboardSnapshot, HostToUiMessage, SimpleDashboardAction,
@@ -99,6 +100,7 @@ pub struct CoreController {
     share_long_press_fired: bool,
     xbox_share_status: XboxShareRuntimeStatus,
     last_display: DisplayColorSummary,
+    screenshot_encode_sem: Arc<Semaphore>,
 }
 
 impl CoreController {
@@ -133,6 +135,7 @@ impl CoreController {
             share_long_press_fired: false,
             xbox_share_status,
             last_display,
+            screenshot_encode_sem: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -312,8 +315,23 @@ impl CoreController {
         if let Some(handle) = self.dashboard.take() {
             let _ = handle.send(HostToUiMessage::Shutdown);
         }
-        if let Err(err) = self.backend.stop().await {
-            warn!(error = %err, "Error stopping capture backend cleanly");
+        match self.backend.stop().await {
+            Ok(Some(staged_path)) => {
+                let (game, ts) = self
+                    .active_recording
+                    .take()
+                    .unwrap_or_else(|| (detect_active_game(), Local::now()));
+                if let Err(err) =
+                    organize_capture_async(staged_path, self.config.output_dir.clone(), game, ts)
+                        .await
+                {
+                    warn!(error = %err, "Failed to organize active recording during quit");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(error = %err, "Error stopping capture backend cleanly");
+            }
         }
         (self.ui_tx)(UiCommand::Quit);
     }
@@ -358,8 +376,23 @@ impl CoreController {
         self.standby_deadline = None;
         self.in_standby = true;
 
-        if let Err(err) = self.backend.stop().await {
-            warn!(error = %err, "Error stopping backend while entering standby");
+        match self.backend.stop().await {
+            Ok(Some(staged_path)) => {
+                let (game, ts) = self
+                    .active_recording
+                    .take()
+                    .unwrap_or_else(|| (detect_active_game(), Local::now()));
+                if let Err(err) =
+                    organize_capture_async(staged_path, self.config.output_dir.clone(), game, ts)
+                        .await
+                {
+                    warn!(error = %err, "Failed to organize active recording while entering standby");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(error = %err, "Error stopping backend while entering standby");
+            }
         }
         self.set_ui_status(BackendStatus::Standby);
         info!("Capture engine entered Standby mode");
@@ -463,6 +496,7 @@ impl CoreController {
                 {
                     warn!(error = %err, "Failed to save updated config.toml from Dashboard");
                 }
+                self.backend.sync_config(&new_cfg).await;
                 if hotkeys_changed {
                     (self.ui_tx)(UiCommand::UpdateHotkeys(new_cfg.hotkeys.clone()));
                 }
@@ -836,6 +870,9 @@ impl CoreController {
                     info!(output_dir = %new_cfg.output_dir.display(), "Reloaded config.toml");
                     let replay_changed = new_cfg.backend.obs.replay_buffer_seconds
                         != self.config.backend.obs.replay_buffer_seconds;
+                    let gamebar_changed = new_cfg.xbox_share.override_game_bar
+                        != self.config.xbox_share.override_game_bar;
+                    self.backend.sync_config(&new_cfg).await;
                     (self.ui_tx)(UiCommand::UpdateHotkeys(new_cfg.hotkeys.clone()));
                     (self.ui_tx)(UiCommand::UpdateIdleMode(new_cfg.idle_mode));
                     if replay_changed {
@@ -843,12 +880,33 @@ impl CoreController {
                         (self.ui_tx)(UiCommand::UpdateReplayDuration(secs));
                         let _ = self.backend.set_replay_buffer_duration(secs).await;
                     }
+                    if gamebar_changed {
+                        let res = if new_cfg.xbox_share.override_game_bar {
+                            gamebar::apply_override()
+                        } else {
+                            gamebar::restore_defaults()
+                        };
+                        if let Err(err) = res {
+                            warn!(error = %err, "Failed to update Game Bar override on reload");
+                        }
+                        (self.ui_tx)(UiCommand::UpdateGameBarOverride(gamebar::is_overridden()));
+                    }
                     self.config = new_cfg;
+                    if !self.in_standby
+                        && self.last_status == BackendStatus::Disconnected
+                        && matches!(
+                            check_setup_status(&self.config.backend.obs),
+                            Ok(SetupStatus::Ready)
+                        )
+                    {
+                        info!("OBS setup is now ready after reload; starting capture engine");
+                        let _ = self.wake_engine(None).await;
+                    }
                     self.push_dashboard_snapshot();
                     notify::notify_message(
                         &self.config.notifications,
                         "Flare — Config Reloaded",
-                        "Updated hotkeys, screenshot, and idle settings.",
+                        "Updated hotkeys, screenshot, OBS, and idle settings.",
                         CueKind::Capture,
                     );
                 }
@@ -890,8 +948,12 @@ impl CoreController {
         if self.config.screenshots.native_hdr_avif {
             let fg_hwnd = current_foreground_hwnd();
             let capture_cursor = self.config.screenshots.capture_cursor;
-            let dest = build_capture_path(&self.config.output_dir, &game, ts, "avif");
-            info!(game = %game, path = %dest.display(), "Capturing native HDR/SDR AVIF screenshot");
+            let reserved = reserve_capture_path(&self.config.output_dir, &game, ts, "avif");
+            info!(
+                game = %game,
+                path = %reserved.path().display(),
+                "Capturing native HDR/SDR AVIF screenshot"
+            );
 
             let capture_res =
                 tokio::task::spawn_blocking(move || capture_native_frame(fg_hwnd, capture_cursor))
@@ -902,42 +964,55 @@ impl CoreController {
                     let screenshot_cfg = self.config.screenshots.clone();
                     let notif_cfg = self.config.notifications.clone();
                     let game_clone = game.clone();
-                    tokio::task::spawn_blocking(move || {
-                        match encode_and_save_avif(captured, &dest, &screenshot_cfg) {
-                            Ok(res) => {
-                                let name = res
-                                    .path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("screenshot.avif");
-                                let mode = if res.is_hdr { "10-bit HDR" } else { "SDR" };
-                                let kb = res.bytes_written / 1024;
-                                notify::notify_message(
-                                    &notif_cfg,
-                                    &format!("Flare — {mode} Screenshot Saved"),
-                                    &format!(
-                                        "{game_clone}/{name} ({}x{}, {kb} KB)",
-                                        res.width, res.height
-                                    ),
-                                    CueKind::Capture,
-                                );
+                    let sem = self.screenshot_encode_sem.clone();
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem.acquire_owned().await else {
+                            return;
+                        };
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let dest_guard = reserved;
+                            match encode_and_save_avif(captured, dest_guard.path(), &screenshot_cfg)
+                            {
+                                Ok(res) => {
+                                    let name = res
+                                        .path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("screenshot.avif");
+                                    let mode = if res.is_hdr { "10-bit HDR" } else { "SDR" };
+                                    let kb = res.bytes_written / 1024;
+                                    notify::notify_message(
+                                        &notif_cfg,
+                                        &format!("Flare — {mode} Screenshot Saved"),
+                                        &format!(
+                                            "{game_clone}/{name} ({}x{}, {kb} KB)",
+                                            res.width, res.height
+                                        ),
+                                        CueKind::Capture,
+                                    );
+                                }
+                                Err(err) => {
+                                    error!(error = %err, "Failed to encode/save native AVIF screenshot");
+                                    notify::notify_message(
+                                        &notif_cfg,
+                                        "Flare — Screenshot Encode Failed",
+                                        &err.to_string(),
+                                        CueKind::Error,
+                                    );
+                                }
                             }
-                            Err(err) => {
-                                error!(error = %err, "Failed to encode/save native AVIF screenshot");
-                                notify::notify_message(
-                                    &notif_cfg,
-                                    "Flare — Screenshot Encode Failed",
-                                    &err.to_string(),
-                                    CueKind::Error,
-                                );
-                            }
-                        }
+                        })
+                        .await;
                     });
                     return;
                 }
                 Ok(Err(err)) => {
                     warn!(error = %err, "Native WGC screenshot failed");
-                    if !self.config.screenshots.fallback_to_backend {
+                    let backend_ready = matches!(self.last_status, BackendStatus::Ready { .. });
+                    if !self.config.screenshots.fallback_to_backend
+                        || self.in_standby
+                        || !backend_ready
+                    {
                         notify::notify_message(
                             &self.config.notifications,
                             "Flare — Screenshot Failed",
@@ -950,7 +1025,11 @@ impl CoreController {
                 }
                 Err(join_err) => {
                     error!(error = %join_err, "Native screenshot worker panicked");
-                    if !self.config.screenshots.fallback_to_backend {
+                    let backend_ready = matches!(self.last_status, BackendStatus::Ready { .. });
+                    if !self.config.screenshots.fallback_to_backend
+                        || self.in_standby
+                        || !backend_ready
+                    {
                         notify::notify_message(
                             &self.config.notifications,
                             "Flare — Screenshot Failed",
