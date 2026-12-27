@@ -8,7 +8,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::backend::BackendStatus;
 use crate::backend::native_still::display::DisplayColorSummary;
-use crate::config::{HotkeyConfig, IdleMode};
+use crate::config::{HotkeyConfig, IdleMode, clamp_replay_buffer_seconds, format_replay_duration};
 use crate::core::FlareAction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,7 @@ pub struct TrayController {
     toggle_replay_item: MenuItem,
     toggle_engine_item: MenuItem,
     idle_mode_item: MenuItem,
+    gamebar_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     menu_actions: HashMap<MenuId, FlareAction>,
 }
@@ -45,7 +46,10 @@ impl TrayController {
         idle_mode: IdleMode,
         display: &DisplayColorSummary,
         autostart_enabled: bool,
+        gamebar_overridden: bool,
     ) -> Result<Self> {
+        let replay_seconds = clamp_replay_buffer_seconds(replay_seconds);
+        let dur = format_replay_duration(replay_seconds);
         let icon_idle = build_badge_icon([120, 128, 142], [185, 192, 204])?;
         let icon_ready = build_badge_icon([245, 130, 32], [255, 206, 84])?;
         let icon_recording = build_badge_icon([225, 45, 57], [255, 130, 130])?;
@@ -59,10 +63,7 @@ impl TrayController {
 
         let open_dashboard_item = MenuItem::new("Open Flare Dashboard", true, None);
         let save_replay_item = MenuItem::new(
-            format!(
-                "Save Last {}s Replay ({})",
-                replay_seconds, hotkeys.save_replay
-            ),
+            format!("Save Last {dur} Replay ({})", hotkeys.save_replay),
             true,
             None,
         );
@@ -86,6 +87,12 @@ impl TrayController {
             None,
         );
         let idle_mode_item = MenuItem::new(idle_mode_label(idle_mode), true, None);
+        let gamebar_item = CheckMenuItem::new(
+            "Override Xbox Game Bar (Share Button)",
+            true,
+            gamebar_overridden,
+            None,
+        );
         let autostart_item =
             CheckMenuItem::new("Start with Windows", true, autostart_enabled, None);
 
@@ -108,6 +115,7 @@ impl TrayController {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&toggle_engine_item)?;
         menu.append(&idle_mode_item)?;
+        menu.append(&gamebar_item)?;
         menu.append(&autostart_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&open_folder_item)?;
@@ -131,6 +139,10 @@ impl TrayController {
             FlareAction::ToggleEngineStandby,
         );
         menu_actions.insert(idle_mode_item.id().clone(), FlareAction::ToggleIdleMode);
+        menu_actions.insert(
+            gamebar_item.id().clone(),
+            FlareAction::ToggleGameBarOverride,
+        );
         menu_actions.insert(autostart_item.id().clone(), FlareAction::ToggleAutoStart);
         menu_actions.insert(
             open_folder_item.id().clone(),
@@ -164,6 +176,7 @@ impl TrayController {
             toggle_replay_item,
             toggle_engine_item,
             idle_mode_item,
+            gamebar_item,
             autostart_item,
             menu_actions,
         })
@@ -228,10 +241,11 @@ impl TrayController {
                         "Put Engine to Standby",
                     )
                 } else if *replay_active {
+                    let dur = format_replay_duration(self.replay_seconds);
                     (
                         TrayState::Ready,
-                        format!("Flare — Replay Ready ({}s)", self.replay_seconds),
-                        format!("Flare — {}s Replay Buffer Ready", self.replay_seconds),
+                        format!("Flare — Replay Ready ({dur})"),
+                        format!("Flare — {dur} Replay Buffer Ready"),
                         format!("Start Recording ({})", self.hotkeys.toggle_recording),
                         "Pause Replay Buffer",
                         "Put Engine to Standby",
@@ -278,11 +292,32 @@ impl TrayController {
         self.autostart_item.set_checked(enabled);
     }
 
+    pub fn update_gamebar_override(&mut self, overridden: bool) {
+        self.gamebar_item.set_checked(overridden);
+    }
+
+    pub fn update_replay_duration(&mut self, seconds: u32) {
+        self.replay_seconds = clamp_replay_buffer_seconds(seconds);
+        let dur = format_replay_duration(self.replay_seconds);
+        self.save_replay_item.set_text(format!(
+            "Save Last {dur} Replay ({})",
+            self.hotkeys.save_replay
+        ));
+        if self.current_state == TrayState::Ready {
+            self.status_item
+                .set_text(format!("Flare — Replay Ready ({dur})"));
+            let _ = self
+                .tray_icon
+                .set_tooltip(Some(format!("Flare — {dur} Replay Buffer Ready")));
+        }
+    }
+
     pub fn update_hotkeys(&mut self, hotkeys: HotkeyConfig) {
         self.hotkeys = hotkeys;
+        let dur = format_replay_duration(self.replay_seconds);
         self.save_replay_item.set_text(format!(
-            "Save Last {}s Replay ({})",
-            self.replay_seconds, self.hotkeys.save_replay
+            "Save Last {dur} Replay ({})",
+            self.hotkeys.save_replay
         ));
         self.screenshot_item.set_text(format!(
             "Take HDR/SDR AVIF Screenshot ({})",

@@ -21,8 +21,13 @@ use eframe::egui::{
 use crate::backend::BackendStatus;
 use crate::backend::native_still::display::query_primary_display_summary;
 use crate::backend::obs_setup::{SetupStatus, check_setup_status};
-use crate::config::{ChromaSubsampling, Config, HotkeyConfig, IdleMode};
+use crate::config::{
+    ChromaSubsampling, Config, HotkeyConfig, IdleMode, MAX_REPLAY_BUFFER_SECONDS,
+    MIN_REPLAY_BUFFER_SECONDS, format_replay_duration, recommended_replay_buffer_ram_mb,
+};
 use crate::core::autostart;
+use crate::core::gamebar;
+use crate::core::xbox_share::XboxShareRuntimeStatus;
 use crate::ui::dashboard::captures::{
     CaptureEntry, format_bytes, open_capture_file, reveal_in_explorer, scan_captures,
 };
@@ -170,6 +175,8 @@ impl FlareDashboardApp {
             display: initial_display,
             config: initial_cfg,
             autostart_enabled: autostart::is_enabled(),
+            gamebar_overridden: gamebar::is_overridden(),
+            xbox_share_status: XboxShareRuntimeStatus::default(),
             obs_setup_ready,
             obs_missing_items,
         };
@@ -466,19 +473,21 @@ impl FlareDashboardApp {
         ui.add_space(4.0);
 
         let replay_sec = self.state.config.backend.obs.replay_buffer_seconds;
+        let replay_dur = format_replay_duration(replay_sec);
         let hk_replay = self.state.config.hotkeys.save_replay.clone();
         let hk_rec = self.state.config.hotkeys.toggle_recording.clone();
         let hk_shot = self.state.config.hotkeys.screenshot.clone();
 
         ui.columns(2, |cols| {
+            let replay_sub = if is_standby {
+                format!("Wakes engine and starts {replay_dur} RAM replay buffer")
+            } else {
+                "Saves instant replay clip (or long-press Xbox Share)".to_string()
+            };
             if action_card(
                 &mut cols[0],
-                &format!("Save Last {replay_sec}s Replay"),
-                if is_standby {
-                    "Wakes engine and starts 30s RAM replay buffer"
-                } else {
-                    "Saves instant replay clip organized by active game"
-                },
+                &format!("Save Last {replay_dur} Replay"),
+                &replay_sub,
                 &hk_replay,
                 ACCENT_FLARE,
             ) {
@@ -491,9 +500,9 @@ impl FlareDashboardApp {
                 &mut cols[0],
                 "Take HDR / SDR AVIF Screenshot",
                 if self.state.display.hdr_enabled {
-                    "Native 10-bit scRGB -> BT.2020 PQ AVIF (works in standby)"
+                    "Native 10-bit BT.2020 PQ AVIF (or 1-click Xbox Share)"
                 } else {
-                    "Native BT.709 sRGB AVIF (0% idle overhead, works in standby)"
+                    "Native BT.709 sRGB AVIF (or 1-click Xbox Share)"
                 },
                 &hk_shot,
                 ACCENT_AMBER,
@@ -610,6 +619,25 @@ impl FlareDashboardApp {
                         "{}  ·  {sync_note}",
                         self.state.display.tray_label()
                     ));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Xbox Share").color(TEXT_SECONDARY));
+                    ui.horizontal(|ui| {
+                        let summary = if self.state.config.xbox_share.enabled {
+                            format!(
+                                "1-Click: AVIF  ·  Hold ({}ms): {replay_dur} Replay",
+                                self.state.config.xbox_share.long_press_ms
+                            )
+                        } else {
+                            "Disabled".to_string()
+                        };
+                        ui.label(summary);
+                        if self.state.gamebar_overridden {
+                            chip_badge(ui, "Game Bar Overridden", ACCENT_GREEN, BG_ELEVATED);
+                        } else {
+                            chip_badge(ui, "Game Bar Active", ACCENT_AMBER, BG_ELEVATED);
+                        }
+                    });
                     ui.end_row();
 
                     ui.label(RichText::new("Captures Folder").color(TEXT_SECONDARY));
@@ -871,107 +899,217 @@ impl FlareDashboardApp {
     }
 
     fn render_hotkeys_tab(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Global Hotkeys").size(15.0).strong());
-                    ui.label(
-                        RichText::new(
-                            "Click 'Record' on any action, then press your desired key combination. Changes save and apply live.",
-                        )
-                        .size(12.0)
-                        .color(TEXT_SECONDARY),
-                    );
+        let mut config_changed = false;
+        let replay_sec = self.state.config.backend.obs.replay_buffer_seconds;
+        let replay_dur = format_replay_duration(replay_sec);
+
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Xbox Controller Share Button card
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Xbox Controller Share Button Override")
+                                .size(15.0)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(self.state.xbox_share_status.summary())
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.state.gamebar_overridden {
+                            chip_badge(ui, "Game Bar Overridden", ACCENT_GREEN, BG_ELEVATED);
+                        } else {
+                            chip_badge(ui, "Game Bar Active", ACCENT_AMBER, BG_ELEVATED);
+                        }
+                    });
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Reset Defaults").clicked() {
-                        self.state.config.hotkeys = HotkeyConfig::default();
-                        self.recording_hotkey = None;
-                        self.hotkey_feedback =
-                            Some(("Restored default hotkeys.".to_string(), false));
-                        self.apply_config(Some("Default hotkeys restored"));
-                    }
+
+                ui.add_space(10.0);
+
+                // Clear mapping pills
+                ui.columns(2, |cols| {
+                    Frame::new()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(&mut cols[0], |ui| {
+                            ui.horizontal(|ui| {
+                                chip_badge(ui, "1-Click", ACCENT_AMBER, BG_CARD);
+                                ui.label(
+                                    RichText::new("Take HDR / SDR AVIF Screenshot")
+                                        .strong()
+                                        .size(13.0),
+                                );
+                            });
+                        });
+                    Frame::new()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(&mut cols[1], |ui| {
+                            ui.horizontal(|ui| {
+                                chip_badge(ui, "Long-Press", ACCENT_FLARE, BG_CARD);
+                                ui.label(
+                                    RichText::new(format!("Save Last {replay_dur} Replay"))
+                                        .strong()
+                                        .size(13.0),
+                                );
+                            });
+                        });
+                });
+
+                ui.add_space(10.0);
+
+                if setting_toggle_row(
+                    ui,
+                    "Enable Xbox Share Button Controls",
+                    "Intercepts Share button over USB-C, Xbox Wireless Adapter, and Bluetooth (0% idle CPU)",
+                    &mut self.state.config.xbox_share.enabled,
+                ) {
+                    config_changed = true;
+                }
+
+                let mut gamebar_ui = self.state.gamebar_overridden;
+                if setting_toggle_row(
+                    ui,
+                    "Override Xbox Game Bar",
+                    "Disables Windows GameDVR capture & Game Bar controller shortcut via HKCU (reversible, zero UAC)",
+                    &mut gamebar_ui,
+                ) {
+                    self.state.gamebar_overridden = gamebar_ui;
+                    self.state.config.xbox_share.override_game_bar = gamebar_ui;
+                    self.trigger(SimpleDashboardAction::ToggleGameBarOverride);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Long-Press Hold Threshold").color(TEXT_SECONDARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let resp = ui.add(
+                            Slider::new(&mut self.state.config.xbox_share.long_press_ms, 250..=1500)
+                                .suffix(" ms")
+                                .step_by(50.0),
+                        );
+                        if resp.changed() {
+                            config_changed = true;
+                        }
+                    });
                 });
             });
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
 
-            let replay_sec = self.state.config.backend.obs.replay_buffer_seconds;
-            let rows = [
-                (
-                    RecordingHotkeyField::SaveReplay,
-                    format!("Save Last {replay_sec}s Replay"),
-                    "Writes the RAM replay buffer to disk organized by active game",
-                    self.state.config.hotkeys.save_replay.clone(),
-                ),
-                (
-                    RecordingHotkeyField::ToggleRecording,
-                    "Start / Stop Recording".to_string(),
-                    "Toggles 10-bit hardware AV1/HEVC Fragmented MP4 recording",
-                    self.state.config.hotkeys.toggle_recording.clone(),
-                ),
-                (
-                    RecordingHotkeyField::Screenshot,
-                    "Take HDR / SDR AVIF Screenshot".to_string(),
-                    "Captures native 10-bit BT.2020 PQ HDR or BT.709 SDR AVIF",
-                    self.state.config.hotkeys.screenshot.clone(),
-                ),
-            ];
+            // Keyboard Global Hotkeys card
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Keyboard Global Hotkeys").size(15.0).strong());
+                        ui.label(
+                            RichText::new(
+                                "Click 'Record' on any action, then press your desired key combination. Changes save and apply live.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Reset Defaults").clicked() {
+                            self.state.config.hotkeys = HotkeyConfig::default();
+                            self.recording_hotkey = None;
+                            self.hotkey_feedback =
+                                Some(("Restored default hotkeys.".to_string(), false));
+                            self.apply_config(Some("Default hotkeys restored"));
+                        }
+                    });
+                });
 
-            for (field, title, desc, binding) in rows {
-                let is_recording = self.recording_hotkey == Some(field);
-                Frame::new()
-                    .fill(BG_ELEVATED)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if is_recording {
-                            ACCENT_FLARE
-                        } else {
-                            BORDER_SUBTLE
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(title).strong().size(14.0));
-                                ui.label(RichText::new(desc).size(12.0).color(TEXT_SECONDARY));
-                            });
+                ui.add_space(12.0);
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if is_recording {
-                                    if ui.button("Cancel").clicked() {
-                                        self.recording_hotkey = None;
+                let rows = [
+                    (
+                        RecordingHotkeyField::SaveReplay,
+                        format!("Save Last {replay_dur} Replay"),
+                        "Writes the RAM replay buffer to disk organized by active game",
+                        self.state.config.hotkeys.save_replay.clone(),
+                    ),
+                    (
+                        RecordingHotkeyField::ToggleRecording,
+                        "Start / Stop Recording".to_string(),
+                        "Toggles 10-bit hardware AV1/HEVC Fragmented MP4 recording",
+                        self.state.config.hotkeys.toggle_recording.clone(),
+                    ),
+                    (
+                        RecordingHotkeyField::Screenshot,
+                        "Take HDR / SDR AVIF Screenshot".to_string(),
+                        "Captures native 10-bit BT.2020 PQ HDR or BT.709 SDR AVIF",
+                        self.state.config.hotkeys.screenshot.clone(),
+                    ),
+                ];
+
+                for (field, title, desc, binding) in rows {
+                    let is_recording = self.recording_hotkey == Some(field);
+                    Frame::new()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_recording {
+                                ACCENT_FLARE
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(title).strong().size(14.0));
+                                    ui.label(RichText::new(desc).size(12.0).color(TEXT_SECONDARY));
+                                });
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_recording {
+                                        if ui.button("Cancel").clicked() {
+                                            self.recording_hotkey = None;
+                                        }
+                                        chip_badge(
+                                            ui,
+                                            "Press key combo... (Esc)",
+                                            ACCENT_AMBER,
+                                            BG_CARD,
+                                        );
+                                    } else {
+                                        if ui.button("Record").clicked() {
+                                            self.recording_hotkey = Some(field);
+                                            self.hotkey_feedback = None;
+                                        }
+                                        chip_badge(ui, &binding, TEXT_PRIMARY, BG_CARD);
                                     }
-                                    chip_badge(
-                                        ui,
-                                        "Press key combo... (Esc)",
-                                        ACCENT_AMBER,
-                                        BG_CARD,
-                                    );
-                                } else {
-                                    if ui.button("Record").clicked() {
-                                        self.recording_hotkey = Some(field);
-                                        self.hotkey_feedback = None;
-                                    }
-                                    chip_badge(ui, &binding, TEXT_PRIMARY, BG_CARD);
-                                }
+                                });
                             });
                         });
-                    });
-                ui.add_space(6.0);
-            }
+                    ui.add_space(6.0);
+                }
 
-            if let Some((msg, is_err)) = &self.hotkey_feedback {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(msg)
-                        .size(12.5)
-                        .color(if *is_err { ACCENT_RED } else { ACCENT_GREEN }),
-                );
-            }
+                if let Some((msg, is_err)) = &self.hotkey_feedback {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(12.5)
+                            .color(if *is_err { ACCENT_RED } else { ACCENT_GREEN }),
+                    );
+                }
+            });
         });
+
+        if config_changed {
+            self.apply_config(Some("Xbox Share settings saved"));
+        }
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
@@ -1248,10 +1386,14 @@ impl FlareDashboardApp {
 
             ui.add_space(10.0);
 
-            // 4. OBS Engine
+            // 4. Replay Buffer & OBS Engine
             card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("OBS Capture Engine").size(14.5).strong());
+                    ui.label(
+                        RichText::new("Replay Buffer & OBS Engine")
+                            .size(14.5)
+                            .strong(),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Setup / Reset OBS Profile...").clicked() {
                             self.trigger(SimpleDashboardAction::RunBackendSetup);
@@ -1261,7 +1403,71 @@ impl FlareDashboardApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+
+                // Replay buffer duration (15s min -> 15m max) with quick presets + live OBS sync
+                let current_rb = self.state.config.backend.obs.replay_buffer_seconds;
+                let ram_cap_mb = recommended_replay_buffer_ram_mb(current_rb);
+                let ram_label = if ram_cap_mb >= 1024 {
+                    format!("{:.1} GB", ram_cap_mb as f64 / 1024.0)
+                } else {
+                    format!("{ram_cap_mb} MB")
+                };
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Replay Buffer Length: {}",
+                                format_replay_duration(current_rb)
+                            ))
+                            .size(13.5)
+                            .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "15 sec min – 15 min max · auto OBS RAM ceiling {ram_label} (applied live)"
+                            ))
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let resp = ui.add(
+                            Slider::new(
+                                &mut self.state.config.backend.obs.replay_buffer_seconds,
+                                MIN_REPLAY_BUFFER_SECONDS..=MAX_REPLAY_BUFFER_SECONDS,
+                            )
+                            .step_by(15.0)
+                            .custom_formatter(|v, _| format_replay_duration(v.round() as u32)),
+                        );
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            config_changed = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (secs, label) in [
+                        (15u32, "15s"),
+                        (30, "30s"),
+                        (60, "1m"),
+                        (120, "2m"),
+                        (300, "5m"),
+                        (600, "10m"),
+                        (900, "15m"),
+                    ] {
+                        let selected =
+                            self.state.config.backend.obs.replay_buffer_seconds == secs;
+                        if ui.selectable_label(selected, label).clicked() && !selected {
+                            self.state.config.backend.obs.replay_buffer_seconds = secs;
+                            config_changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
 
                 if setting_toggle_row(
                     ui,
@@ -1293,7 +1499,7 @@ impl FlareDashboardApp {
                 if setting_toggle_row(
                     ui,
                     "Auto-Start Replay Buffer",
-                    "Enable the 30-second RAM replay buffer on engine startup",
+                    "Enable the RAM replay buffer automatically on engine startup",
                     &mut self.state.config.backend.obs.auto_start_replay_buffer,
                 ) {
                     config_changed = true;
@@ -1362,7 +1568,10 @@ fn status_badge_info(status: &BackendStatus, replay_secs: u32) -> (Color32, Stri
             if *recording_active {
                 (ACCENT_RED, "Recording Active".to_string())
             } else if *replay_active {
-                (ACCENT_GREEN, format!("Replay Ready · {replay_secs}s"))
+                (
+                    ACCENT_GREEN,
+                    format!("Replay Ready · {}", format_replay_duration(replay_secs)),
+                )
             } else {
                 (ACCENT_AMBER, "Ready (Replay Paused)".to_string())
             }

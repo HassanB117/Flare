@@ -6,7 +6,8 @@ An ultra-lightweight **Rust** screen and game capture companion for **Windows 11
 
 - **High resolution, small files:** 10-bit hardware AV1 / HEVC video (`CQP`, Fragmented MP4) and native 10-bit HDR AVIF stills.
 - **True HDR accuracy:** `P010` + `Rec. 2100 (PQ)` ST.2084 video pipeline and native scRGB → 10-bit BT.2020 PQ AVIF stills without SDR clipping.
-- **Instant 30-second replay buffer** plus on-demand video recording and screenshots.
+- **Instant replay buffer (15s – 15m)** plus on-demand video recording and native screenshots.
+- **Xbox Controller Share Button override:** Replaces Windows Xbox Game Bar capture with **1-click = 10-bit HDR/SDR AVIF screenshot** and **long-press = save replay buffer** across USB-C, Xbox Wireless Adapter, and Bluetooth (zero polling via Microsoft `GameInput` + Win32 Raw Input HID).
 - **Ultra-light footprint:** Pure native Win32 tray app (~5–15 MB RAM, ~0% idle CPU) with an on-demand pure-Rust `egui` Dashboard (left-click tray icon to open; closing exits the UI process so Windows reclaims 100% of GPU/UI memory). No Electron, Tauri, WebView2, or background polling loops.
 - **Zero-touch OBS isolation:** Runs OBS with a dedicated `FlareCapture` profile and scene collection—never touches your existing OBS profiles.
 
@@ -46,9 +47,16 @@ On first launch (or anytime via the tray menu → **Setup / Reset OBS Profile...
 
 Manual reference templates and settings are also documented in [obs_blueprint/README.md](obs_blueprint/README.md).
 
-## Default Hotkeys
+## Xbox Controller Share Button & Hotkeys
 
-Configurable in `%APPDATA%\Flare\config.toml` (apply changes anytime with **Reload Config** in the tray menu):
+Flare overrides the Xbox Series X|S controller **Share button** from Xbox Game Bar (`HKCU`, reversible in 1 click, zero UAC):
+
+| Controller Input | Action |
+| --- | --- |
+| **Xbox Share — One-Click** | Take 10-bit HDR / SDR AVIF Screenshot |
+| **Xbox Share — Long-Press** (default `500 ms`) | Save Replay Buffer (`15s` – `15m`) |
+
+Keyboard hotkeys are also configurable via the **Hotkeys** tab in the Dashboard or `%APPDATA%\Flare\config.toml`:
 
 | Action | Default Hotkey |
 | --- | --- |

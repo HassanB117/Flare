@@ -1,7 +1,9 @@
 pub mod active_game;
 pub mod autostart;
+pub mod gamebar;
 pub mod hotkeys;
 pub mod organizer;
+pub mod xbox_share;
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -21,9 +23,10 @@ use crate::backend::native_still::{
 };
 use crate::backend::obs_setup::{SetupStatus, check_setup_status};
 use crate::backend::{BackendEvent, BackendStatus, CaptureBackend};
-use crate::config::{Config, HotkeyConfig, IdleMode};
+use crate::config::{Config, HotkeyConfig, IdleMode, format_replay_duration};
 use crate::core::active_game::{detect_active_game, detect_fullscreen_game_for_hwnd};
 use crate::core::organizer::{build_capture_path, organize_capture_async};
+use crate::core::xbox_share::XboxShareRuntimeStatus;
 use crate::ui::ipc::{
     DashboardProcessHandle, DashboardSnapshot, HostToUiMessage, SimpleDashboardAction,
     UiToHostMessage,
@@ -51,6 +54,9 @@ pub enum FlareAction {
     ToggleEngineStandby,
     ToggleIdleMode,
     ToggleAutoStart,
+    ToggleGameBarOverride,
+    XboxSharePressed,
+    XboxShareReleased,
     ForegroundWindowChanged(isize),
     DisplayConfigChanged,
     OpenCapturesFolder,
@@ -67,6 +73,8 @@ pub enum UiCommand {
     UpdateDisplay(DisplayColorSummary),
     UpdateIdleMode(IdleMode),
     UpdateAutoStart(bool),
+    UpdateGameBarOverride(bool),
+    UpdateReplayDuration(u32),
     UpdateHotkeys(HotkeyConfig),
     RunBackendSetupPrompt,
     Quit,
@@ -86,6 +94,10 @@ pub struct CoreController {
     last_status: BackendStatus,
     reconnect_deadline: Option<(Instant, u32)>,
     standby_deadline: Option<Instant>,
+    share_hold_deadline: Option<Instant>,
+    share_pressed: bool,
+    share_long_press_fired: bool,
+    xbox_share_status: XboxShareRuntimeStatus,
     last_display: DisplayColorSummary,
 }
 
@@ -95,6 +107,7 @@ impl CoreController {
         backend: Box<dyn CaptureBackend>,
         ui_tx: Box<dyn Fn(UiCommand) + Send + Sync>,
         action_tx: mpsc::UnboundedSender<FlareAction>,
+        xbox_share_status: XboxShareRuntimeStatus,
     ) -> Self {
         let in_standby = config.idle_mode == IdleMode::OnDemand;
         let last_status = if in_standby {
@@ -115,6 +128,10 @@ impl CoreController {
             last_status,
             reconnect_deadline: None,
             standby_deadline: None,
+            share_hold_deadline: None,
+            share_pressed: false,
+            share_long_press_fired: false,
+            xbox_share_status,
             last_display,
         }
     }
@@ -132,6 +149,8 @@ impl CoreController {
             display: self.last_display.clone(),
             config: self.config.clone(),
             autostart_enabled: autostart::is_enabled(),
+            gamebar_overridden: gamebar::is_overridden(),
+            xbox_share_status: self.xbox_share_status.clone(),
             obs_setup_ready,
             obs_missing_items,
         }
@@ -177,6 +196,9 @@ impl CoreController {
                     SimpleDashboardAction::ToggleEngineStandby => FlareAction::ToggleEngineStandby,
                     SimpleDashboardAction::ToggleIdleMode => FlareAction::ToggleIdleMode,
                     SimpleDashboardAction::ToggleAutoStart => FlareAction::ToggleAutoStart,
+                    SimpleDashboardAction::ToggleGameBarOverride => {
+                        FlareAction::ToggleGameBarOverride
+                    }
                     SimpleDashboardAction::RunBackendSetup => FlareAction::RunBackendSetup,
                     SimpleDashboardAction::OpenCapturesFolder => FlareAction::OpenCapturesFolder,
                     SimpleDashboardAction::OpenConfigFile => FlareAction::OpenConfigFile,
@@ -208,6 +230,19 @@ impl CoreController {
 
         (self.ui_tx)(UiCommand::UpdateDisplay(self.last_display.clone()));
         (self.ui_tx)(UiCommand::UpdateIdleMode(self.config.idle_mode));
+        (self.ui_tx)(UiCommand::UpdateReplayDuration(
+            self.config.backend.obs.replay_buffer_seconds,
+        ));
+
+        if self.config.xbox_share.enabled
+            && self.config.xbox_share.override_game_bar
+            && !gamebar::is_overridden()
+        {
+            match gamebar::apply_override() {
+                Ok(()) => (self.ui_tx)(UiCommand::UpdateGameBarOverride(true)),
+                Err(err) => warn!(error = %err, "Failed to apply initial Xbox Game Bar override"),
+            }
+        }
 
         if self.in_standby {
             info!("Starting Flare in On-Demand standby mode (0% capture engine overhead)");
@@ -237,6 +272,12 @@ impl CoreController {
                     None => std::future::pending().await,
                 }
             };
+            let share_hold_sleep = async {
+                match self.share_hold_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
 
             tokio::select! {
                 Some(action) = action_rx.recv() => {
@@ -262,6 +303,9 @@ impl CoreController {
                 _ = standby_sleep => {
                     self.enter_standby_if_idle().await;
                 }
+                _ = share_hold_sleep => {
+                    self.handle_xbox_share_long_press().await;
+                }
             }
         }
 
@@ -282,13 +326,11 @@ impl CoreController {
         match self.backend.start().await {
             Ok(()) => {
                 if let Some(game) = reason_game {
+                    let dur = format_replay_duration(self.config.backend.obs.replay_buffer_seconds);
                     notify::notify_message(
                         &self.config.notifications,
                         "Flare — Engine Awake",
-                        &format!(
-                            "Detected {game} — {}s replay buffer active.",
-                            self.config.backend.obs.replay_buffer_seconds
-                        ),
+                        &format!("Detected {game} — {dur} replay buffer active."),
                         CueKind::Capture,
                     );
                 }
@@ -407,9 +449,15 @@ impl CoreController {
                 self.open_or_focus_dashboard();
             }
             FlareAction::ApplyConfig(new_cfg) => {
-                let new_cfg = *new_cfg;
+                let mut new_cfg = *new_cfg;
+                new_cfg.normalize();
                 let hotkeys_changed = new_cfg.hotkeys != self.config.hotkeys;
                 let idle_changed = new_cfg.idle_mode != self.config.idle_mode;
+                let replay_secs_changed = new_cfg.backend.obs.replay_buffer_seconds
+                    != self.config.backend.obs.replay_buffer_seconds;
+                let gamebar_override_changed = new_cfg.xbox_share.override_game_bar
+                    != self.config.xbox_share.override_game_bar;
+
                 if let Ok(path) = Config::config_path()
                     && let Err(err) = new_cfg.save_to(&path)
                 {
@@ -421,8 +469,89 @@ impl CoreController {
                 if idle_changed {
                     (self.ui_tx)(UiCommand::UpdateIdleMode(new_cfg.idle_mode));
                 }
+                if replay_secs_changed {
+                    let secs = new_cfg.backend.obs.replay_buffer_seconds;
+                    (self.ui_tx)(UiCommand::UpdateReplayDuration(secs));
+                    if let Err(err) = self.backend.set_replay_buffer_duration(secs).await {
+                        warn!(error = %err, "Failed to live-update OBS replay buffer duration");
+                    }
+                }
+                if gamebar_override_changed {
+                    let enable = new_cfg.xbox_share.override_game_bar;
+                    let res = if enable {
+                        gamebar::apply_override()
+                    } else {
+                        gamebar::restore_defaults()
+                    };
+                    if let Err(err) = res {
+                        warn!(error = %err, "Failed to update Xbox Game Bar override");
+                    }
+                    (self.ui_tx)(UiCommand::UpdateGameBarOverride(gamebar::is_overridden()));
+                }
                 self.config = new_cfg;
                 self.push_dashboard_snapshot();
+            }
+            FlareAction::XboxSharePressed => {
+                if !self.config.xbox_share.enabled {
+                    return true;
+                }
+                self.share_pressed = true;
+                self.share_long_press_fired = false;
+                let hold_ms = self.config.xbox_share.long_press_ms.clamp(250, 1500) as u64;
+                self.share_hold_deadline = Some(Instant::now() + Duration::from_millis(hold_ms));
+            }
+            FlareAction::XboxShareReleased => {
+                self.share_hold_deadline = None;
+                let should_snap = self.config.xbox_share.enabled
+                    && self.share_pressed
+                    && !self.share_long_press_fired;
+                self.share_pressed = false;
+                self.share_long_press_fired = false;
+
+                if should_snap {
+                    info!("Xbox Share one-click detected -> capturing native AVIF screenshot");
+                    self.handle_take_screenshot().await;
+                }
+            }
+            FlareAction::ToggleGameBarOverride => {
+                let target = !gamebar::is_overridden();
+                let res = if target {
+                    gamebar::apply_override()
+                } else {
+                    gamebar::restore_defaults()
+                };
+                match res {
+                    Ok(()) => {
+                        self.config.xbox_share.override_game_bar = target;
+                        if let Ok(path) = Config::config_path() {
+                            let _ = self.config.save_to(&path);
+                        }
+                        let active = gamebar::is_overridden();
+                        (self.ui_tx)(UiCommand::UpdateGameBarOverride(active));
+                        self.push_dashboard_snapshot();
+                        let msg = if active {
+                            "Xbox Game Bar capture suppressed. Share button now controls Flare."
+                        } else {
+                            "Restored default Windows Xbox Game Bar capture settings."
+                        };
+                        notify::notify_message(
+                            &self.config.notifications,
+                            "Flare — Xbox Game Bar",
+                            msg,
+                            CueKind::Capture,
+                        );
+                    }
+                    Err(err) => {
+                        error!(error = %err, "Failed to toggle Xbox Game Bar override");
+                        (self.ui_tx)(UiCommand::UpdateGameBarOverride(gamebar::is_overridden()));
+                        notify::notify_message(
+                            &self.config.notifications,
+                            "Flare — Game Bar Override Error",
+                            &err.to_string(),
+                            CueKind::Error,
+                        );
+                    }
+                }
             }
             FlareAction::SaveReplay => {
                 if self.in_standby {
@@ -705,8 +834,15 @@ impl CoreController {
             FlareAction::ReloadConfig => match Config::load_or_create() {
                 Ok(new_cfg) => {
                     info!(output_dir = %new_cfg.output_dir.display(), "Reloaded config.toml");
+                    let replay_changed = new_cfg.backend.obs.replay_buffer_seconds
+                        != self.config.backend.obs.replay_buffer_seconds;
                     (self.ui_tx)(UiCommand::UpdateHotkeys(new_cfg.hotkeys.clone()));
                     (self.ui_tx)(UiCommand::UpdateIdleMode(new_cfg.idle_mode));
+                    if replay_changed {
+                        let secs = new_cfg.backend.obs.replay_buffer_seconds;
+                        (self.ui_tx)(UiCommand::UpdateReplayDuration(secs));
+                        let _ = self.backend.set_replay_buffer_duration(secs).await;
+                    }
                     self.config = new_cfg;
                     self.push_dashboard_snapshot();
                     notify::notify_message(
@@ -735,6 +871,16 @@ impl CoreController {
             }
         }
         true
+    }
+
+    async fn handle_xbox_share_long_press(&mut self) {
+        self.share_hold_deadline = None;
+        if !self.config.xbox_share.enabled || !self.share_pressed || self.share_long_press_fired {
+            return;
+        }
+        self.share_long_press_fired = true;
+        info!("Xbox Share long-press detected -> saving replay buffer clip");
+        self.handle_action(FlareAction::SaveReplay).await;
     }
 
     async fn handle_take_screenshot(&mut self) {

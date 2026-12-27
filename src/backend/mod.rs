@@ -61,6 +61,7 @@ pub trait CaptureBackend: Send + Sync {
     async fn status(&self) -> BackendStatus;
 
     async fn set_replay_buffer(&mut self, enabled: bool) -> Result<(), BackendError>;
+    async fn set_replay_buffer_duration(&mut self, seconds: u32) -> Result<(), BackendError>;
     async fn save_replay(&mut self) -> Result<(), BackendError>;
 
     async fn start_recording(&mut self) -> Result<(), BackendError>;

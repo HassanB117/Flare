@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,18 +8,26 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use obws::Client;
 use obws::events::Event;
+use obws::requests::profiles::SetParameter;
 use obws::requests::sources::{SaveScreenshot, SourceId};
 use tokio::process::{Child, Command};
 use tokio::sync::{RwLock, broadcast};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ENDSESSION_CLOSEAPP, EnumWindows, GetWindowThreadProcessId, PostMessageW, PostThreadMessageW,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_QUIT,
+};
+use windows::core::BOOL;
 
 use crate::backend::native_still::display::query_primary_display_summary;
 use crate::backend::obs_setup::{
     is_obs_running, locate_obs_executable, sync_flare_profile_color_mode,
+    sync_flare_profile_replay_buffer,
 };
 use crate::backend::{BackendError, BackendEvent, BackendStatus, CaptureBackend};
-use crate::config::ObsConfig;
+use crate::config::{ObsConfig, clamp_replay_buffer_seconds, recommended_replay_buffer_ram_mb};
 
 /// OBS Studio backend controlled strictly through `obs-websocket` v5 (`obws`).
 /// All OBS-specific flags, profile/collection isolation, and WebSocket types stay in this file.
@@ -100,6 +109,13 @@ impl ObsBackend {
                     warn!(error = %err, "Failed to sync FlareCapture HDR/SDR profile before launch");
                 }
             }
+        }
+
+        if let Err(err) = sync_flare_profile_replay_buffer(
+            &self.config.profile,
+            self.config.replay_buffer_seconds,
+        ) {
+            warn!(error = %err, "Failed to sync FlareCapture replay buffer duration before launch");
         }
 
         let args = self.build_launch_args();
@@ -325,6 +341,22 @@ impl CaptureBackend for ObsBackend {
             if let Ok(true) = client.replay_buffer().status().await {
                 let _ = client.replay_buffer().stop().await;
             }
+
+            // Wait for OBS outputs (recording & replay buffer) to finish stopping cleanly
+            // so OBS will accept a graceful close without prompting or corrupting files.
+            for _ in 0..30 {
+                let rec_active = client
+                    .recording()
+                    .status()
+                    .await
+                    .map(|s| s.active)
+                    .unwrap_or(false);
+                let rb_active = client.replay_buffer().status().await.unwrap_or(false);
+                if !rec_active && !rb_active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
 
         if let Some(handle) = self.event_task.take() {
@@ -334,11 +366,7 @@ impl CaptureBackend for ObsBackend {
         if self.config.stop_obs_on_exit
             && let Some(mut child) = self.obs_child.take()
         {
-            info!("Shutting down OBS Studio instance launched by Flare");
-            // Give OBS a short window to flush fragmented MP4 trailer cleanly before terminating
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            graceful_shutdown_obs_child(&mut child).await;
         }
 
         self.set_status(BackendStatus::Disconnected).await;
@@ -364,6 +392,62 @@ impl CaptureBackend for ObsBackend {
                 .await
                 .map_err(|e| BackendError::Communication(e.to_string()))?;
         }
+        Ok(())
+    }
+
+    async fn set_replay_buffer_duration(&mut self, seconds: u32) -> Result<(), BackendError> {
+        let clamped = clamp_replay_buffer_seconds(seconds);
+        let ram_mb = recommended_replay_buffer_ram_mb(clamped);
+        self.config.replay_buffer_seconds = clamped;
+
+        if let Err(err) = sync_flare_profile_replay_buffer(&self.config.profile, clamped) {
+            warn!(error = %err, "Failed to update FlareCapture basic.ini replay duration");
+        }
+
+        // If OBS is currently connected, live-update AdvOut profile parameters and cycle the replay buffer
+        if let Some(client) = self.client.clone() {
+            let secs_str = clamped.to_string();
+            let ram_str = ram_mb.to_string();
+
+            client
+                .profiles()
+                .set_parameter(SetParameter {
+                    category: "AdvOut",
+                    name: "RecRBTime",
+                    value: Some(&secs_str),
+                })
+                .await
+                .map_err(|e| BackendError::Communication(e.to_string()))?;
+
+            client
+                .profiles()
+                .set_parameter(SetParameter {
+                    category: "AdvOut",
+                    name: "RecRBSize",
+                    value: Some(&ram_str),
+                })
+                .await
+                .map_err(|e| BackendError::Communication(e.to_string()))?;
+
+            let was_active = client.replay_buffer().status().await.unwrap_or(false);
+            if was_active {
+                let _ = client.replay_buffer().stop().await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                client
+                    .replay_buffer()
+                    .start()
+                    .await
+                    .map_err(|e| BackendError::Communication(e.to_string()))?;
+            }
+
+            info!(
+                replay_seconds = clamped,
+                ram_cap_mb = ram_mb,
+                restarted_buffer = was_active,
+                "Applied live OBS replay buffer duration update"
+            );
+        }
+
         Ok(())
     }
 
@@ -452,6 +536,136 @@ impl CaptureBackend for ObsBackend {
     fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent> {
         self.events_tx.subscribe()
     }
+}
+
+/// Gracefully shuts down a Flare-launched OBS process so OBS removes its `.sentinel` file
+/// cleanly and never shows "OBS Studio Crash Detected" on the next launch.
+async fn graceful_shutdown_obs_child(child: &mut Child) {
+    let Some(pid) = child.id() else {
+        let _ = child.wait().await;
+        return;
+    };
+
+    info!(
+        pid,
+        "Gracefully shutting down OBS Studio instance launched by Flare"
+    );
+
+    // Stage 1: Post WM_CLOSE to OBS's top-level windows (works for both visible and hidden tray windows)
+    let mut thread_ids = post_wm_close_to_process(pid);
+
+    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+        info!(pid, ?status, "OBS Studio exited cleanly via WM_CLOSE");
+        return;
+    }
+
+    // Stage 2: If OBS has "Minimize to tray on close" enabled, WM_CLOSE only hides the window.
+    // Signal a graceful app-close session event (Qt handles WM_ENDSESSION cleanly) and WM_QUIT.
+    debug!(
+        pid,
+        "OBS still running after WM_CLOSE; requesting graceful Qt quit"
+    );
+    thread_ids.extend(send_end_session_to_process(pid));
+
+    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+        info!(
+            pid,
+            ?status,
+            "OBS Studio exited cleanly via graceful session close"
+        );
+        return;
+    }
+
+    for tid in thread_ids {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        info!(pid, ?status, "OBS Studio exited cleanly via WM_QUIT");
+        return;
+    }
+
+    // Stage 3: Last-resort fallback only if OBS is genuinely unresponsive after 8 seconds
+    warn!(
+        pid,
+        "OBS Studio did not exit gracefully in time; forcing termination"
+    );
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+fn post_wm_close_to_process(pid: u32) -> HashSet<u32> {
+    let (hwnds, thread_ids) = collect_process_windows(pid);
+    for hwnd in hwnds {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    thread_ids
+}
+
+fn send_end_session_to_process(pid: u32) -> HashSet<u32> {
+    let (hwnds, thread_ids) = collect_process_windows(pid);
+    for hwnd in hwnds {
+        unsafe {
+            let mut _res = 0usize;
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_QUERYENDSESSION,
+                WPARAM(0),
+                LPARAM(ENDSESSION_CLOSEAPP as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut _res),
+            );
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_ENDSESSION,
+                WPARAM(1),
+                LPARAM(ENDSESSION_CLOSEAPP as isize),
+                SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut _res),
+            );
+        }
+    }
+    thread_ids
+}
+
+struct EnumWindowsState {
+    target_pid: u32,
+    hwnds: Vec<HWND>,
+    thread_ids: HashSet<u32>,
+}
+
+fn collect_process_windows(pid: u32) -> (Vec<HWND>, HashSet<u32>) {
+    let mut state = EnumWindowsState {
+        target_pid: pid,
+        hwnds: Vec::new(),
+        thread_ids: HashSet::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_obs_windows_proc),
+            LPARAM((&mut state as *mut EnumWindowsState) as isize),
+        );
+    }
+    (state.hwnds, state.thread_ids)
+}
+
+unsafe extern "system" fn enum_obs_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut EnumWindowsState) };
+    let mut window_pid = 0u32;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut window_pid)) };
+    if window_pid == state.target_pid {
+        state.hwnds.push(hwnd);
+        if tid != 0 {
+            state.thread_ids.insert(tid);
+        }
+    }
+    BOOL(1)
 }
 
 #[cfg(test)]

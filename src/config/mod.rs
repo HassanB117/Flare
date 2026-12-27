@@ -5,6 +5,38 @@ use anyhow::{Context, Result};
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 
+/// Minimum configurable replay buffer duration (15 seconds).
+pub const MIN_REPLAY_BUFFER_SECONDS: u32 = 15;
+/// Maximum configurable replay buffer duration (15 minutes = 900 seconds).
+pub const MAX_REPLAY_BUFFER_SECONDS: u32 = 900;
+
+/// Clamps any replay buffer duration into the supported `[15s, 15m]` range.
+pub fn clamp_replay_buffer_seconds(seconds: u32) -> u32 {
+    seconds.clamp(MIN_REPLAY_BUFFER_SECONDS, MAX_REPLAY_BUFFER_SECONDS)
+}
+
+/// Formats a replay buffer duration cleanly (`"15s"`, `"30s"`, `"2m"`, `"1m 30s"`, `"15m"`).
+pub fn format_replay_duration(seconds: u32) -> String {
+    let clamped = clamp_replay_buffer_seconds(seconds);
+    if clamped < 60 {
+        format!("{clamped}s")
+    } else if clamped.is_multiple_of(60) {
+        format!("{}m", clamped / 60)
+    } else {
+        format!("{}m {}s", clamped / 60, clamped % 60)
+    }
+}
+
+/// Calculates a generous OBS RAM ceiling (`RecRBSize` in MB) for the requested replay duration
+/// so high-bitrate 1440p/4K 10-bit HDR AV1/HEVC buffers never truncate early.
+pub fn recommended_replay_buffer_ram_mb(seconds: u32) -> u32 {
+    let clamped = clamp_replay_buffer_seconds(seconds);
+    // ~8 MB/s (~64 Mbps) headroom + 256 MB margin, rounded up to 256 MB increments, capped at 8 GB
+    let raw = clamped.saturating_mul(8).saturating_add(256);
+    let rounded = raw.div_ceil(256).saturating_mul(256);
+    rounded.clamp(512, 8192)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
@@ -12,6 +44,7 @@ pub struct Config {
     /// Defaults to `<User Videos>\Flare` and can be changed freely by the user.
     pub output_dir: PathBuf,
     pub hotkeys: HotkeyConfig,
+    pub xbox_share: XboxShareConfig,
     pub notifications: NotificationConfig,
     pub screenshots: ScreenshotConfig,
     pub idle_mode: IdleMode,
@@ -25,6 +58,20 @@ pub struct HotkeyConfig {
     pub save_replay: String,
     pub toggle_recording: String,
     pub screenshot: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct XboxShareConfig {
+    /// Listen for the Xbox Series X|S controller Share button (one-click = screenshot,
+    /// long-press = save replay buffer) via GameInput + Raw Input HID (0% idle CPU).
+    pub enabled: bool,
+    /// Suppress Windows Xbox Game Bar capture & controller shortcut via HKCU registry
+    /// (zero admin/UAC, reversible anytime) so pressing Share triggers only Flare.
+    pub override_game_bar: bool,
+    /// Hold duration in milliseconds to trigger Save Replay Buffer instead of Screenshot.
+    /// Clamped to `250..=1500` ms (default: 500 ms).
+    pub long_press_ms: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,11 +174,22 @@ impl Default for Config {
         Self {
             output_dir: default_output_dir(),
             hotkeys: HotkeyConfig::default(),
+            xbox_share: XboxShareConfig::default(),
             notifications: NotificationConfig::default(),
             screenshots: ScreenshotConfig::default(),
             idle_mode: IdleMode::default(),
             on_demand: OnDemandConfig::default(),
             backend: BackendConfig::default(),
+        }
+    }
+}
+
+impl Default for XboxShareConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            override_game_bar: true,
+            long_press_ms: 500,
         }
     }
 }
@@ -226,9 +284,19 @@ impl Config {
     pub fn load_from(path: &PathBuf) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config at {}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
+        let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse config at {}", path.display()))?;
+        cfg.normalize();
         Ok(cfg)
+    }
+
+    /// Clamps numeric config fields into their valid operating ranges.
+    pub fn normalize(&mut self) {
+        self.backend.obs.replay_buffer_seconds =
+            clamp_replay_buffer_seconds(self.backend.obs.replay_buffer_seconds);
+        self.xbox_share.long_press_ms = self.xbox_share.long_press_ms.clamp(250, 1500);
+        self.screenshots.quality = self.screenshots.quality.clamp(1, 100);
+        self.screenshots.speed = self.screenshots.speed.clamp(1, 10);
     }
 
     pub fn save_to(&self, path: &PathBuf) -> Result<()> {
@@ -288,5 +356,19 @@ capture_cursor = true
         );
         assert!(parsed.screenshots.capture_cursor);
         assert!(parsed.screenshots.native_hdr_avif);
+    }
+
+    #[test]
+    fn replay_duration_clamps_formats_and_sizes_ram() {
+        assert_eq!(clamp_replay_buffer_seconds(5), 15);
+        assert_eq!(clamp_replay_buffer_seconds(1200), 900);
+        assert_eq!(format_replay_duration(15), "15s");
+        assert_eq!(format_replay_duration(30), "30s");
+        assert_eq!(format_replay_duration(90), "1m 30s");
+        assert_eq!(format_replay_duration(300), "5m");
+        assert_eq!(format_replay_duration(900), "15m");
+        assert_eq!(recommended_replay_buffer_ram_mb(15), 512);
+        assert_eq!(recommended_replay_buffer_ram_mb(30), 512);
+        assert!(recommended_replay_buffer_ram_mb(900) >= 7168);
     }
 }

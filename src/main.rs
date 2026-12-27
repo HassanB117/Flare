@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
     GetMessageW, MSG, PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage,
     WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
-    WNDCLASSW, WS_OVERLAPPED,
+    WM_INPUT, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -38,7 +38,9 @@ use crate::backend::obs_setup::{
 };
 use crate::config::Config;
 use crate::core::autostart;
+use crate::core::gamebar;
 use crate::core::hotkeys::HotkeyRegistry;
+use crate::core::xbox_share::{self, GameInputShareGuard, ShareButtonEdge, XboxShareRuntimeStatus};
 use crate::core::{CoreController, FlareAction, UiCommand};
 use crate::ui::dialog;
 use crate::ui::tray::TrayController;
@@ -120,6 +122,10 @@ impl HiddenEventWindow {
             Some(Self(hwnd))
         }
     }
+
+    fn hwnd(&self) -> HWND {
+        self.0
+    }
 }
 
 impl Drop for HiddenEventWindow {
@@ -140,6 +146,8 @@ unsafe extern "system" fn event_wnd_proc(
         && let Some(tx) = SYSTEM_ACTION_TX.get()
     {
         let _ = tx.send(FlareAction::DisplayConfigChanged);
+    } else if msg == WM_INPUT {
+        xbox_share::handle_wm_input(lparam);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
@@ -282,6 +290,7 @@ fn main() -> Result<()> {
 
     let initial_display = query_primary_display_summary();
     let autostart_enabled = autostart::is_enabled();
+    let gamebar_overridden = gamebar::is_overridden();
 
     // Native Win32 system tray + dynamic hotkey registry (zero background polling)
     let mut tray = TrayController::new(
@@ -290,14 +299,33 @@ fn main() -> Result<()> {
         cfg.idle_mode,
         &initial_display,
         autostart_enabled,
+        gamebar_overridden,
     )?;
     let menu_map = Arc::new(tray.menu_actions());
     let hotkey_map = Arc::new(RwLock::new(HashMap::<u32, FlareAction>::new()));
     let mut hotkey_registry = HotkeyRegistry::new(hotkey_map.clone())?;
     hotkey_registry.apply_config(&cfg.hotkeys)?;
 
-    // Hidden top-level window for WM_DISPLAYCHANGE + WinEvent hook for EVENT_SYSTEM_FOREGROUND
-    let _event_window = HiddenEventWindow::create();
+    // Hidden top-level window for WM_DISPLAYCHANGE + WM_INPUT (Raw Input Xbox Share HID)
+    let event_window = HiddenEventWindow::create();
+    {
+        let tx = action_tx.clone();
+        xbox_share::install_edge_callback(move |edge| {
+            let action = match edge {
+                ShareButtonEdge::Pressed => FlareAction::XboxSharePressed,
+                ShareButtonEdge::Released => FlareAction::XboxShareReleased,
+            };
+            let _ = tx.send(action);
+        });
+    }
+    let _game_input_share_guard = GameInputShareGuard::start();
+    let raw_input_share_active = event_window
+        .as_ref()
+        .is_some_and(|w| xbox_share::register_raw_input_share_listener(w.hwnd()));
+    let xbox_share_status = XboxShareRuntimeStatus {
+        game_input_active: _game_input_share_guard.is_some(),
+        raw_input_active: raw_input_share_active,
+    };
     let _fg_hook = WinEventHookGuard(unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -378,8 +406,13 @@ fn main() -> Result<()> {
 
             rt.block_on(async move {
                 let backend = Box::new(ObsBackend::new(controller_cfg.backend.obs.clone()));
-                let controller =
-                    CoreController::new(controller_cfg, backend, ui_dispatch, controller_action_tx);
+                let controller = CoreController::new(
+                    controller_cfg,
+                    backend,
+                    ui_dispatch,
+                    controller_action_tx,
+                    xbox_share_status,
+                );
                 controller.run(action_rx).await;
             });
         })
@@ -403,6 +436,12 @@ fn main() -> Result<()> {
                         }
                         UiCommand::UpdateAutoStart(enabled) => {
                             tray.update_autostart(enabled);
+                        }
+                        UiCommand::UpdateGameBarOverride(overridden) => {
+                            tray.update_gamebar_override(overridden);
+                        }
+                        UiCommand::UpdateReplayDuration(secs) => {
+                            tray.update_replay_duration(secs);
                         }
                         UiCommand::UpdateHotkeys(new_hotkeys) => {
                             if let Err(err) = hotkey_registry.apply_config(&new_hotkeys) {

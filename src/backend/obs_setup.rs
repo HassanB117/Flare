@@ -24,7 +24,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 
-use crate::config::{Config, ObsConfig};
+use crate::config::{
+    Config, ObsConfig, clamp_replay_buffer_seconds, recommended_replay_buffer_ram_mb,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuVendor {
@@ -410,6 +412,85 @@ pub fn sync_flare_profile_color_mode(profile_name: &str, hdr: bool) -> Result<bo
     Ok(changed)
 }
 
+/// Patches `[AdvOut]` `RecRBTime` and `RecRBSize` inside an isolated `FlareCapture` `basic.ini`
+/// without modifying any other section or key. Returns `(patched_contents, changed)`.
+pub fn patch_basic_ini_replay_buffer(raw: &str, seconds: u32, max_ram_mb: u32) -> (String, bool) {
+    let clamped_secs = clamp_replay_buffer_seconds(seconds);
+    let target_time = clamped_secs.to_string();
+    let target_size = max_ram_mb.to_string();
+
+    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = raw.ends_with('\n');
+    let mut in_adv_out = false;
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_adv_out = trimmed.eq_ignore_ascii_case("[AdvOut]");
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        if in_adv_out {
+            if let Some(val) = trimmed.strip_prefix("RecRBTime=") {
+                if val.trim() != target_time {
+                    changed = true;
+                }
+                out_lines.push(format!("RecRBTime={target_time}"));
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix("RecRBSize=") {
+                if val.trim() != target_size {
+                    changed = true;
+                }
+                out_lines.push(format!("RecRBSize={target_size}"));
+                continue;
+            }
+        }
+
+        out_lines.push(line.to_string());
+    }
+
+    let mut joined = out_lines.join(line_ending);
+    if trailing_newline {
+        joined.push_str(line_ending);
+    }
+    (joined, changed)
+}
+
+/// Syncs ONLY the isolated `FlareCapture` profile's `basic.ini` replay buffer duration
+/// (`RecRBTime`) and scaled RAM ceiling (`RecRBSize`) for durations between 15s and 15m.
+pub fn sync_flare_profile_replay_buffer(profile_name: &str, seconds: u32) -> Result<bool> {
+    let obs_dir = obs_config_dir()?;
+    let ini_path = obs_dir
+        .join("basic")
+        .join("profiles")
+        .join(profile_name)
+        .join("basic.ini");
+    if !ini_path.exists() {
+        return Ok(false);
+    }
+
+    let clamped = clamp_replay_buffer_seconds(seconds);
+    let ram_mb = recommended_replay_buffer_ram_mb(clamped);
+    let raw = fs::read_to_string(&ini_path)
+        .with_context(|| format!("failed to read {}", ini_path.display()))?;
+    let (patched, changed) = patch_basic_ini_replay_buffer(&raw, clamped, ram_mb);
+    if changed {
+        fs::write(&ini_path, patched)
+            .with_context(|| format!("failed to update {}", ini_path.display()))?;
+        info!(
+            profile = profile_name,
+            replay_seconds = clamped,
+            ram_cap_mb = ram_mb,
+            "Synced isolated FlareCapture OBS replay buffer duration"
+        );
+    }
+    Ok(changed)
+}
+
 /// Syncs existing OBS WebSocket port & password into `ObsConfig` if `FlareCapture` was already set up.
 pub fn sync_existing_websocket_credentials(obs_cfg: &mut ObsConfig) {
     let Ok(obs_dir) = obs_config_dir() else {
@@ -615,7 +696,7 @@ pub fn render_basic_ini(plan: &SetupPlan) -> String {
          RecSplitFile=false\r\n\
          RecRB=true\r\n\
          RecRBTime={rb_sec}\r\n\
-         RecRBSize=1024\r\n\
+         RecRBSize={rb_ram_mb}\r\n\
          RecRBPrefix=Replay\r\n\
          RecRBSuffix=\r\n\
          Rescale=false\r\n\
@@ -635,7 +716,8 @@ pub fn render_basic_ini(plan: &SetupPlan) -> String {
         fps = fps,
         staging = staging_path,
         encoder = plan.hardware.encoder.obs_encoder_id,
-        rb_sec = plan.replay_buffer_seconds,
+        rb_sec = clamp_replay_buffer_seconds(plan.replay_buffer_seconds),
+        rb_ram_mb = recommended_replay_buffer_ram_mb(plan.replay_buffer_seconds),
     )
 }
 
@@ -892,6 +974,18 @@ mod tests {
         let (hdr, changed_to_hdr) = patch_basic_ini_color_mode(&sdr, true);
         assert!(changed_to_hdr);
         assert_eq!(hdr, sample);
+    }
+
+    #[test]
+    fn patch_basic_ini_updates_replay_duration_and_ram_cap() {
+        let sample = "[General]\r\nName=FlareCapture\r\n\r\n[AdvOut]\r\nRecRB=true\r\nRecRBTime=30\r\nRecRBSize=1024\r\nRecRBPrefix=Replay\r\n";
+        let (updated, changed) = patch_basic_ini_replay_buffer(sample, 900, 7680);
+        assert!(changed);
+        assert!(updated.contains("RecRBTime=900\r\nRecRBSize=7680\r\n"));
+        assert!(updated.contains("RecRBPrefix=Replay\r\n"));
+
+        let (_, changed_again) = patch_basic_ini_replay_buffer(&updated, 900, 7680);
+        assert!(!changed_again);
     }
 
     #[test]

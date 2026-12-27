@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::backend::BackendStatus;
 use crate::backend::native_still::display::DisplayColorSummary;
 use crate::config::Config;
+use crate::core::xbox_share::XboxShareRuntimeStatus;
 
 /// Complete live state snapshot pushed from the tray host to the dashboard UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +26,8 @@ pub struct DashboardSnapshot {
     pub display: DisplayColorSummary,
     pub config: Config,
     pub autostart_enabled: bool,
+    pub gamebar_overridden: bool,
+    pub xbox_share_status: XboxShareRuntimeStatus,
     pub obs_setup_ready: bool,
     pub obs_missing_items: Vec<String>,
 }
@@ -47,6 +50,7 @@ pub enum SimpleDashboardAction {
     ToggleEngineStandby,
     ToggleIdleMode,
     ToggleAutoStart,
+    ToggleGameBarOverride,
     RunBackendSetup,
     OpenCapturesFolder,
     OpenConfigFile,
@@ -167,6 +171,11 @@ mod tests {
             },
             config: Config::default(),
             autostart_enabled: false,
+            gamebar_overridden: true,
+            xbox_share_status: XboxShareRuntimeStatus {
+                game_input_active: true,
+                raw_input_active: true,
+            },
             obs_setup_ready: true,
             obs_missing_items: Vec::new(),
         };
