@@ -5,12 +5,13 @@
 //! 2. Grab a single `R16G16B16A16_FLOAT` scRGB (HDR) or `B8G8R8A8_UNORM` (SDR) frame
 //!    via Windows Graphics Capture (`CreateFreeThreaded`).
 //! 3. Convert scRGB -> 10-bit BT.2020 PQ ST.2084 (or clean sRGB -> BT.709 for SDR).
-//! 4. Encode to AVIF via pure-Rust `rav1e` + `avif-serialize` with explicit CICP `colr` (`nclx`) metadata.
+//! 4. Encode to AVIF via libaom or rav1e with explicit CICP `colr` (`nclx`) metadata.
 
 pub mod capture;
 pub mod color;
 pub mod display;
 pub mod encode;
+mod libaom;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use crate::backend::native_still::color::{
     convert_bgra8_srgb_to_bt709_8bit, convert_scrgb16f_to_bt2020_pq_10bit,
 };
 use crate::backend::native_still::display::query_target_monitor;
-use crate::backend::native_still::encode::{encode_hdr_bt2020_pq_avif, encode_sdr_srgb_avif};
+use crate::backend::native_still::encode::{encode_hdr, encode_sdr};
 use crate::config::ScreenshotConfig;
 
 #[derive(Debug, Clone)]
@@ -93,6 +94,49 @@ pub fn capture_native_frame(
     })
 }
 
+/// Keep a lossless backend PNG if it fits. Otherwise use the same size-limited SDR
+/// encoder as native captures. Only the final, checked image gets a visible extension.
+pub fn finalize_backend_png(
+    staged: &Path,
+    png_path: &Path,
+    avif_path: &Path,
+    config: &ScreenshotConfig,
+) -> Result<NativeStillResult> {
+    let start = Instant::now();
+    let size = fs::metadata(staged)?.len();
+    let reader = image::ImageReader::with_format(
+        std::io::BufReader::new(fs::File::open(staged)?),
+        image::ImageFormat::Png,
+    );
+    if size < config.size_limit_bytes() as u64 {
+        let (width, height) = reader.into_dimensions()?;
+        fs::rename(staged, png_path)?;
+        return Ok(NativeStillResult {
+            path: png_path.to_path_buf(),
+            width,
+            height,
+            is_hdr: false,
+            bytes_written: size as usize,
+        });
+    }
+
+    let mut rgba = reader.decode()?.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let captured = PreparedNativeCapture {
+        monitor_name: "OBS".into(),
+        frame: CapturedFrame {
+            width,
+            height,
+            pixels: CapturedPixels::Bgra8Srgb(rgba.into_raw()),
+        },
+        capture_ms: start.elapsed().as_millis(),
+    };
+    encode_and_save_avif(captured, avif_path, config)
+}
+
 /// Stage 2 (background worker): converts the captured frame and encodes a 10-bit HDR PQ or
 /// 8-bit SDR AVIF file to `target_path`.
 pub fn encode_and_save_avif(
@@ -104,29 +148,30 @@ pub fn encode_and_save_avif(
     let width = captured.frame.width;
     let height = captured.frame.height;
 
-    let (avif_bytes, is_hdr) = match &captured.frame.pixels {
+    let (encoded, is_hdr) = match captured.frame.pixels {
         CapturedPixels::Rgba16Float(rgba16f) => {
             let yuv = convert_scrgb16f_to_bt2020_pq_10bit(
-                rgba16f,
+                &rgba16f,
                 width as usize,
                 height as usize,
                 config.chroma_subsampling,
             );
-            let bytes = encode_hdr_bt2020_pq_avif(&yuv, config)?;
-            (bytes, true)
+            drop(rgba16f);
+            (encode_hdr(&yuv, config)?, true)
         }
         CapturedPixels::Bgra8Srgb(bgra8) => {
             let yuv = convert_bgra8_srgb_to_bt709_8bit(
-                bgra8,
+                &bgra8,
                 width as usize,
                 height as usize,
                 config.chroma_subsampling,
             );
-            let bytes = encode_sdr_srgb_avif(&yuv, config)?;
-            (bytes, false)
+            drop(bgra8);
+            (encode_sdr(&yuv, config)?, false)
         }
     };
 
+    let avif_bytes = encoded.bytes;
     let encode_ms = t_encode.elapsed().as_millis();
 
     if let Some(parent) = target_path.parent() {
@@ -144,14 +189,14 @@ pub fn encode_and_save_avif(
             tmp_path.display()
         )
     })?;
-    if let Err(rename_err) = fs::rename(&tmp_path, target_path) {
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
         let _ = fs::remove_file(&tmp_path);
-        fs::write(target_path, &avif_bytes).with_context(|| {
+        return Err(err).with_context(|| {
             format!(
-                "failed to finalize AVIF screenshot to {} (rename error: {rename_err})",
+                "failed to finalize AVIF screenshot to {}",
                 target_path.display()
             )
-        })?;
+        });
     }
 
     let bytes_written = avif_bytes.len();
@@ -162,6 +207,10 @@ pub fn encode_and_save_avif(
         height,
         is_hdr,
         bytes_written,
+        quality = encoded.quality,
+        encoder = encoded.encoder,
+        attempts = encoded.attempts,
+        limit_bytes = config.size_limit_bytes(),
         capture_ms = captured.capture_ms,
         encode_ms,
         "Saved native AVIF screenshot"
@@ -190,6 +239,117 @@ pub fn capture_and_save_avif(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn noisy_frame(width: u32, height: u32) -> image::RgbaImage {
+        let mut seed = 42u32;
+        image::RgbaImage::from_fn(width, height, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, _] = seed.to_le_bytes();
+            image::Rgba([r, g, b, 255])
+        })
+    }
+
+    #[test]
+    fn backend_keeps_small_png_and_reencodes_large_png_at_full_resolution() {
+        let dir = PathBuf::from(format!("target/png-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("test.png.tmp");
+        let png = dir.join("test.png");
+        let avif = dir.join("test.avif");
+        let cfg = ScreenshotConfig {
+            max_size_mb: 1,
+            speed: 10,
+            ..Default::default()
+        };
+        noisy_frame(32, 32)
+            .save_with_format(&staged, image::ImageFormat::Png)
+            .unwrap();
+        let original = fs::read(&staged).unwrap();
+        let small = finalize_backend_png(&staged, &png, &avif, &cfg).unwrap();
+        assert_eq!(small.path, png);
+        assert_eq!(fs::read(&png).unwrap(), original);
+        fs::remove_file(&png).unwrap();
+
+        noisy_frame(800, 600)
+            .save_with_format(&staged, image::ImageFormat::Png)
+            .unwrap();
+        assert!(fs::metadata(&staged).unwrap().len() > 1_000_000);
+        let large = finalize_backend_png(&staged, &png, &avif, &cfg).unwrap();
+        assert_eq!(large.path, avif);
+        assert_eq!((large.width, large.height), (800, 600));
+        assert!(!png.exists());
+        assert!(large.bytes_written < 1_000_000);
+        assert_eq!(
+            fs::metadata(&avif).unwrap().len(),
+            large.bytes_written as u64
+        );
+        fs::remove_file(staged).unwrap();
+        fs::remove_file(avif).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "generates an HDR gradient for external decoder verification"]
+    fn synthetic_hdr_gradient() {
+        let (width, height) = (1920, 1080);
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                // Sweep half-float values up to 12.5 scRGB (1,000 nits).
+                let red = (x * 0x4a00 / (width - 1)) as u16;
+                let green = (y * 0x4a00 / (height - 1)) as u16;
+                rgba.extend_from_slice(&[red, green, 0x3800, 0x3c00]);
+            }
+        }
+        let captured = PreparedNativeCapture {
+            monitor_name: "Synthetic HDR".into(),
+            frame: CapturedFrame {
+                width,
+                height,
+                pixels: CapturedPixels::Rgba16Float(rgba),
+            },
+            capture_ms: 0,
+        };
+        let result = encode_and_save_avif(
+            captured,
+            Path::new("target/synthetic-hdr.avif"),
+            &ScreenshotConfig::default(),
+        )
+        .unwrap();
+        assert!(result.is_hdr);
+        assert!(result.bytes_written < 8_000_000);
+    }
+
+    #[test]
+    #[ignore = "slow full-resolution size and decode fixture for release builds"]
+    fn synthetic_4k_size_limit() {
+        let (width, height) = (3840, 2160);
+        let frame = CapturedFrame {
+            width,
+            height,
+            pixels: CapturedPixels::Bgra8Srgb(noisy_frame(width, height).into_raw()),
+        };
+        let captured = PreparedNativeCapture {
+            monitor_name: "Synthetic".into(),
+            frame,
+            capture_ms: 0,
+        };
+        let start = Instant::now();
+        let result = encode_and_save_avif(
+            captured,
+            Path::new("target/synthetic-4k.avif"),
+            &ScreenshotConfig::default(),
+        )
+        .unwrap();
+        println!(
+            "4K stress test saved {} bytes in {:?}",
+            result.bytes_written,
+            start.elapsed()
+        );
+        assert!(result.bytes_written < 8_000_000);
+    }
 
     #[test]
     #[ignore = "captures the live Windows monitor; run manually with --ignored --nocapture"]

@@ -56,19 +56,19 @@ Open **Settings → Output → Output Mode: `Advanced`**:
   - *(Fallback if you ever need broader legacy player compatibility: **`AMD HW H.265 (HEVC)`** / `h265_texture_amf`)*
 - **Rescale Output:** **Unchecked**
 - **Encoder Settings (`AMD HW AV1`):**
-  - **Rate Control:** **`CQP`**
-  - **CQ Level:** **`20`** *(18 = near-lossless/larger, 20 = crisp sweet spot, 22 = smaller files)*
+  - **Rate Control** — `VBR`
+  - **Video bitrate** — 9,808 / 19,808 / 39,808 kbps for approximately 75 / 150 / 300 MB per minute with 192 kbps audio. The template uses 150 MB/min.
   - **Keyframe Interval:** `2 s`
-  - **Preset:** **`Balanced`** *(fast/balanced hardware preset — zero game FPS impact)*
+  - **Preset** — `Quality`
   - **Profile:** `main` *(AMF automatically uses 10-bit Main profile with `P010`)*
   - **Pre-Analysis / Look-ahead:** **OFF**
   - **VBAQ / Psycho Visual Tuning:** **OFF**
-- **Audio Encoder:** `FFmpeg AAC` @ `192 kbps` (or `256 kbps`)
+- **Audio Encoder** — `FFmpeg AAC` at `192 kbps`
 
 ### Replay Buffer Tab
 - **Enable Replay Buffer:** **Checked**
 - **Maximum Replay Time:** **`30 s`**
-- **Maximum Memory:** **`1024 MB`** *(generous headroom for 4K60 10-bit AV1 30s RAM ring buffer)*
+- **Maximum Memory** — `192 MB` for 30 seconds at the default preset. Flare adjusts this with bitrate and duration.
 
 ---
 
@@ -83,6 +83,6 @@ Open **Settings → Output → Output Mode: `Advanced`**:
 ---
 
 ## Notes for Other GPUs (if Flare is shared later)
-- **NVIDIA RTX 40/50:** `jim_av1_nvenc` (10-bit AV1, CQP 20, Preset `P4`/`P5`, Look-ahead OFF, Psycho Visual Tuning OFF).
-- **NVIDIA RTX 20/30:** `jim_hevc_nvenc` (10-bit HEVC `main10`, CQP 20, Preset `P4`/`P5`, Look-ahead OFF, PVT OFF).
-- **Intel Arc:** `obs_qsv11_av1` (10-bit AV1 ICQ 20, Balanced).
+- **NVIDIA RTX 40/50** — `jim_av1_nvenc` (AV1, VBR, preset `P5`).
+- **NVIDIA RTX 20/30** — `jim_hevc_nvenc` (HEVC `main10`, VBR, preset `P5`).
+- **Intel Arc** — `obs_qsv11_av1` (AV1, VBR, `TU3`).

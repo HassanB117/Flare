@@ -16,8 +16,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::backend::BackendStatus;
 use crate::backend::native_still::display::DisplayColorSummary;
+use crate::backend::{BackendStatus, VideoUpdate};
 use crate::config::Config;
 use crate::core::xbox_share::XboxShareRuntimeStatus;
 
@@ -25,6 +25,8 @@ use crate::core::xbox_share::XboxShareRuntimeStatus;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
     pub status: BackendStatus,
+    #[serde(default)]
+    pub video_update: VideoUpdate,
     pub display: DisplayColorSummary,
     pub config: Config,
     pub autostart_enabled: bool,
@@ -187,6 +189,7 @@ mod tests {
     #[test]
     fn ipc_messages_roundtrip_json() {
         let snap = DashboardSnapshot {
+            video_update: VideoUpdate::AfterRecording,
             status: BackendStatus::Ready {
                 replay_active: true,
                 recording_active: false,

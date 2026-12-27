@@ -18,12 +18,13 @@ use eframe::egui::{
     ScrollArea, Sense, Slider, Stroke, TextEdit, Vec2, ViewportBuilder, ViewportCommand,
 };
 
-use crate::backend::BackendStatus;
 use crate::backend::native_still::display::query_primary_display_summary;
 use crate::backend::obs_setup::{SetupStatus, check_setup_status};
+use crate::backend::{BackendStatus, VideoUpdate};
 use crate::config::{
     ChromaSubsampling, Config, HotkeyConfig, IdleMode, MAX_REPLAY_BUFFER_SECONDS,
-    MIN_REPLAY_BUFFER_SECONDS, format_replay_duration, recommended_replay_buffer_ram_mb,
+    MIN_REPLAY_BUFFER_SECONDS, ScreenshotConfig, VIDEO_PRESETS_MB, estimated_video_mb,
+    format_replay_duration, recommended_replay_buffer_ram_mb, video_kbps_for_target,
 };
 use crate::core::autostart;
 use crate::core::gamebar;
@@ -168,6 +169,7 @@ impl FlareDashboardApp {
         let captures = scan_captures(&initial_cfg.output_dir);
 
         let initial_state = DashboardSnapshot {
+            video_update: VideoUpdate::Current,
             status: match initial_cfg.idle_mode {
                 IdleMode::OnDemand => BackendStatus::Standby,
                 IdleMode::AlwaysReady => BackendStatus::Connecting,
@@ -528,7 +530,7 @@ impl FlareDashboardApp {
                 if is_recording {
                     "Recording active — click to save Fragmented MP4"
                 } else {
-                    "10-bit hardware AV1/HEVC CQP Fragmented MP4"
+                    "Hardware AV1/HEVC · VBR · Fragmented MP4"
                 },
                 &hk_rec,
                 if is_recording { ACCENT_RED } else { ACCENT_SKY },
@@ -1122,6 +1124,7 @@ impl FlareDashboardApp {
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
         let mut config_changed = false;
+        let previous_bitrate = self.state.config.backend.obs.video_bitrate_kbps;
 
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // 1. General & Storage
@@ -1168,8 +1171,8 @@ impl FlareDashboardApp {
 
                 if setting_toggle_row(
                     ui,
-                    "Desktop Toast Notifications",
-                    "Show Windows notifications when replays, recordings, or screenshots save",
+                    "Desktop Notifications",
+                    "Show a small preview in the bottom right after a capture is saved",
                     &mut self.state.config.notifications.toast,
                 ) {
                     config_changed = true;
@@ -1322,11 +1325,34 @@ impl FlareDashboardApp {
                     config_changed = true;
                 }
 
+                if setting_toggle_row(
+                    ui,
+                    "Fast AVIF encoding",
+                    "Use FFmpeg’s libaom CPU encoder when available. Keeps full color detail at 4:4:4.",
+                    &mut self.state.config.screenshots.prefer_libaom,
+                ) {
+                    config_changed = true;
+                }
+
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("AVIF Quality").color(TEXT_SECONDARY));
+                    ui.label(RichText::new("File size limit").color(TEXT_SECONDARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let resp = ui.add(
-                            Slider::new(&mut self.state.config.screenshots.quality, 40..=100),
+                            Slider::new(&mut self.state.config.screenshots.max_size_mb, 1..=ScreenshotConfig::MAX_SIZE_MB)
+                                .suffix(" MB"),
+                        );
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            config_changed = true;
+                        }
+                    });
+                });
+                ui.label(RichText::new("Flare reduces quality only when needed to stay under the limit. Resolution stays the same.").small().color(TEXT_SECONDARY));
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Maximum AVIF quality").color(TEXT_SECONDARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let resp = ui.add(
+                            Slider::new(&mut self.state.config.screenshots.quality, 1..=100),
                         );
                         if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                             config_changed = true;
@@ -1386,8 +1412,8 @@ impl FlareDashboardApp {
 
                 if setting_toggle_row(
                     ui,
-                    "Fallback to OBS PNG on Error",
-                    "Fall back to OBS screenshot if Windows Graphics Capture is blocked",
+                    "Use OBS if native capture fails",
+                    "OBS saves PNG when it fits. Larger screenshots are converted to SDR AVIF.",
                     &mut self.state.config.screenshots.fallback_to_backend,
                 ) {
                     config_changed = true;
@@ -1415,9 +1441,54 @@ impl FlareDashboardApp {
                 });
                 ui.add_space(8.0);
 
-                // Replay buffer duration (15s min -> 15m max) with quick presets + live OBS sync
-                let current_rb = self.state.config.backend.obs.replay_buffer_seconds;
-                let ram_cap_mb = recommended_replay_buffer_ram_mb(current_rb);
+                let obs = &mut self.state.config.backend.obs;
+                let current_rb = obs.replay_buffer_seconds;
+                ui.label(RichText::new("Video size per minute").size(13.5).strong());
+                ui.add_space(4.0);
+                ui.columns(3, |cols| {
+                    for (col, mb) in cols.iter_mut().zip(VIDEO_PRESETS_MB) {
+                        let bitrate = video_kbps_for_target(mb);
+                        let selected = obs.video_bitrate_kbps == bitrate;
+                        let text = RichText::new(format!("{mb} MB/min")).strong()
+                            .color(if selected { BG_BASE } else { TEXT_PRIMARY });
+                        let button = Button::new(text)
+                            .fill(if selected { ACCENT_FLARE } else { BG_ELEVATED })
+                            .stroke(Stroke::new(1.0, if selected { ACCENT_FLARE } else { BORDER_SUBTLE }))
+                            .corner_radius(6);
+                        if col.add_sized([col.available_width(), 34.0], button).clicked()
+                            && (!selected || matches!(self.state.video_update, VideoUpdate::Failed(_))) {
+                            obs.video_bitrate_kbps = bitrate;
+                            config_changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let kbps = obs.video_bitrate_kbps;
+                let custom = if VIDEO_PRESETS_MB.into_iter().any(|mb| video_kbps_for_target(mb) == kbps) {
+                    String::new()
+                } else {
+                    format!("Custom ≈ {:.0} MB/min · ", estimated_video_mb(kbps, 60))
+                };
+                ui.label(RichText::new(format!(
+                    "{custom}{kbps} kbps video · {} replay ≈ {:.0} MB including audio",
+                    format_replay_duration(current_rb), estimated_video_mb(kbps, current_rb)
+                )).size(12.0).color(TEXT_PRIMARY));
+                let (hint, color) = match &self.state.video_update {
+                    VideoUpdate::Failed(reason) => (format!("Could not apply video settings. {reason} Select the preset to retry."), ACCENT_RED),
+                    VideoUpdate::AfterRecording => ("Queued until recording stops. An active replay buffer will start fresh.".into(), ACCENT_AMBER),
+                    VideoUpdate::OnConnect => ("Saved for the next capture engine connection.".into(), TEXT_SECONDARY),
+                    VideoUpdate::Current => match self.state.status {
+                        BackendStatus::Ready { recording_active: true, .. } => ("Changes wait for recording to stop, then reset any active replay buffer.".into(), ACCENT_AMBER),
+                        BackendStatus::Ready { replay_active: true, .. } => ("Changes apply now and clear unsaved replay history. Save any clip you want to keep first.".into(), ACCENT_AMBER),
+                        BackendStatus::Ready { .. } => ("Changes apply to the next recording or replay. Replay stays paused.".into(), TEXT_SECONDARY),
+                        _ => ("Changes apply when the capture engine connects.".into(), TEXT_SECONDARY),
+                    },
+                };
+                ui.label(RichText::new(hint).size(11.5).color(color));
+                ui.add_space(10.0);
+
+                // Duration, memory and bitrate are applied in one replay update.
+                let ram_cap_mb = recommended_replay_buffer_ram_mb(current_rb, kbps);
                 let ram_label = if ram_cap_mb >= 1024 {
                     format!("{:.1} GB", ram_cap_mb as f64 / 1024.0)
                 } else {
@@ -1436,7 +1507,7 @@ impl FlareDashboardApp {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "15 sec min – 15 min max · auto OBS RAM ceiling {ram_label} (applied live)"
+                                "15 sec to 15 min · planned OBS memory limit {ram_label}"
                             ))
                             .size(11.5)
                             .color(TEXT_SECONDARY),
@@ -1479,43 +1550,7 @@ impl FlareDashboardApp {
 
                 ui.add_space(8.0);
 
-                // Video target bitrate / file-size slider (default 6500 kbps ≈ 50 MB/min)
-                let cur_kbps = self.state.config.backend.obs.video_bitrate_kbps;
-                let est_mb_per_min = ((cur_kbps + 192) as f32 * 60.0) / 8192.0;
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Video Bitrate: {} kbps (≈ {:.0} MB/min)",
-                                cur_kbps, est_mb_per_min
-                            ))
-                            .size(13.5)
-                            .strong(),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "VBR Quality preset · applies next time OBS launches / cycles Standby",
-                            )
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let resp = ui.add(
-                            Slider::new(
-                                &mut self.state.config.backend.obs.video_bitrate_kbps,
-                                2000..=30_000,
-                            )
-                            .step_by(500.0)
-                            .suffix(" kbps"),
-                        );
-                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                            config_changed = true;
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
+                ui.separator();
 
                 if setting_toggle_row(
                     ui,
@@ -1565,7 +1600,12 @@ impl FlareDashboardApp {
         });
 
         if config_changed {
-            self.apply_config(Some("Settings saved"));
+            let message = if previous_bitrate != self.state.config.backend.obs.video_bitrate_kbps {
+                "Video preset selected"
+            } else {
+                "Settings saved"
+            };
+            self.apply_config(Some(message));
         }
     }
 }

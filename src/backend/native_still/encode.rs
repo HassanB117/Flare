@@ -1,5 +1,4 @@
-//! Pure-Rust 10-bit HDR (BT.2020 PQ ST.2084) and 8-bit SDR (BT.709 sRGB) AVIF encoder
-//! powered by `rav1e` + `avif-serialize` (zero NASM/C toolchain dependencies).
+//! Both AV1 encoders share the same HDR/SDR metadata and AVIF container writer.
 
 use anyhow::{Context, Result, bail};
 use avif_serialize::{Aviffy, constants as avif_c};
@@ -11,8 +10,55 @@ use rav1e::config::{Config as Rav1eConfig, EncoderConfig, SpeedSettings};
 use rav1e::data::Frame;
 use rav1e::prelude::{EncoderStatus, Pixel};
 
+use super::libaom;
 use crate::backend::native_still::color::{YuvPlanar8, YuvPlanar10};
 use crate::config::{ChromaSubsampling, ScreenshotConfig};
+
+pub(super) struct EncodedScreenshot {
+    pub encoder: &'static str,
+    pub bytes: Vec<u8>,
+    pub quality: u8,
+    pub attempts: u8,
+}
+
+/// Try the ceiling first. Search lower qualities only if the finished AVIF is too large.
+/// Each attempt uses the same uncompressed planes. Never publish an unchecked candidate.
+pub(super) fn encode_under_limit(
+    cfg: &ScreenshotConfig,
+    mut encode: impl FnMut(&ScreenshotConfig) -> Result<Vec<u8>>,
+) -> Result<EncodedScreenshot> {
+    let limit = cfg.size_limit_bytes();
+    let mut trial = cfg.clone();
+    let mut low = 1;
+    let mut high = cfg.quality.clamp(1, 100);
+    let mut best = None;
+    let mut attempts = 0;
+    trial.quality = high;
+    while low <= high {
+        let quality = trial.quality;
+        attempts += 1;
+        let bytes = encode(&trial)?;
+        if bytes.len() < limit {
+            best = Some((quality, bytes));
+            low = quality + 1;
+        } else {
+            high = quality - 1;
+        }
+        trial.quality = (low + high) / 2;
+    }
+    let (quality, bytes) = best.with_context(|| {
+        format!(
+            "No screenshot saved. Increase the {} MB limit to keep full resolution.",
+            cfg.max_size_mb
+        )
+    })?;
+    Ok(EncodedScreenshot {
+        encoder: "rav1e",
+        bytes,
+        quality,
+        attempts,
+    })
+}
 
 /// Maps user-facing visual quality `1..=100` to `rav1e`'s quantizer `1..=255` (lower = higher quality).
 pub fn quality_to_quantizer(quality: u8) -> usize {
@@ -134,6 +180,28 @@ fn configure_aviffy_subsampling(aviffy: &mut Aviffy, subsampling: ChromaSubsampl
     }
 }
 
+pub(super) fn encode_hdr(yuv: &YuvPlanar10, cfg: &ScreenshotConfig) -> Result<EncodedScreenshot> {
+    libaom::try_encode(
+        cfg,
+        yuv.width,
+        yuv.height,
+        [&yuv.y, &yuv.cb, &yuv.cr],
+        |obu| wrap_hdr(yuv, obu),
+    )
+    .unwrap_or_else(|| encode_under_limit(cfg, |trial| encode_hdr_bt2020_pq_avif(yuv, trial)))
+}
+
+pub(super) fn encode_sdr(yuv: &YuvPlanar8, cfg: &ScreenshotConfig) -> Result<EncodedScreenshot> {
+    libaom::try_encode(
+        cfg,
+        yuv.width,
+        yuv.height,
+        [&yuv.y, &yuv.cb, &yuv.cr],
+        |obu| wrap_sdr(yuv, obu),
+    )
+    .unwrap_or_else(|| encode_under_limit(cfg, |trial| encode_sdr_srgb_avif(yuv, trial)))
+}
+
 /// Encodes a 10-bit BT.2020 PQ planar YCbCr image into a complete HDR `.avif` file
 /// with explicit CICP `colr` (`nclx`) metadata (`primaries=9, transfer=16, matrix=9, full_range=true`).
 pub fn encode_hdr_bt2020_pq_avif(yuv: &YuvPlanar10, cfg: &ScreenshotConfig) -> Result<Vec<u8>> {
@@ -164,6 +232,10 @@ pub fn encode_hdr_bt2020_pq_avif(yuv: &YuvPlanar10, cfg: &ScreenshotConfig) -> R
         copy_plane(frame, 2, &yuv.cr, yuv.chroma_width, yuv.chroma_height);
     })?;
 
+    wrap_hdr(yuv, &av1_obu)
+}
+
+fn wrap_hdr(yuv: &YuvPlanar10, av1_obu: &[u8]) -> Result<Vec<u8>> {
     let mut aviffy = Aviffy::new();
     configure_aviffy_subsampling(&mut aviffy, yuv.subsampling);
     aviffy
@@ -179,7 +251,7 @@ pub fn encode_hdr_bt2020_pq_avif(yuv: &YuvPlanar10, cfg: &ScreenshotConfig) -> R
     aviffy
         .write(
             &mut out,
-            &av1_obu,
+            av1_obu,
             None,
             yuv.width as u32,
             yuv.height as u32,
@@ -219,6 +291,10 @@ pub fn encode_sdr_srgb_avif(yuv: &YuvPlanar8, cfg: &ScreenshotConfig) -> Result<
         copy_plane(frame, 2, &yuv.cr, yuv.chroma_width, yuv.chroma_height);
     })?;
 
+    wrap_sdr(yuv, &av1_obu)
+}
+
+fn wrap_sdr(yuv: &YuvPlanar8, av1_obu: &[u8]) -> Result<Vec<u8>> {
     let mut aviffy = Aviffy::new();
     configure_aviffy_subsampling(&mut aviffy, yuv.subsampling);
     aviffy
@@ -231,7 +307,7 @@ pub fn encode_sdr_srgb_avif(yuv: &YuvPlanar8, cfg: &ScreenshotConfig) -> Result<
     aviffy
         .write(
             &mut out,
-            &av1_obu,
+            av1_obu,
             None,
             yuv.width as u32,
             yuv.height as u32,
@@ -250,6 +326,72 @@ mod tests {
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn disabled_fast_path_uses_builtin_encoder() {
+        let cfg = ScreenshotConfig {
+            prefer_libaom: false,
+            ..Default::default()
+        };
+        let yuv =
+            convert_bgra8_srgb_to_bt709_8bit(&[64; 32 * 32 * 4], 32, 32, cfg.chroma_subsampling);
+        let encoded = encode_sdr(&yuv, &cfg).unwrap();
+        assert_eq!(encoded.encoder, "rav1e");
+        assert_eq!(parse_av1c_box(&encoded.bytes), (1, false, false, false));
+        assert!(encoded.bytes.len() < cfg.size_limit_bytes());
+    }
+
+    #[test]
+    fn accepts_one_byte_under_limit_without_retrying() {
+        let cfg = ScreenshotConfig::default();
+        let result = encode_under_limit(&cfg, |trial| {
+            assert_eq!(trial.quality, 100);
+            Ok(vec![0; 7_999_999])
+        })
+        .unwrap();
+        assert_eq!(result.attempts, 1);
+        assert_eq!(result.quality, 100);
+    }
+
+    #[test]
+    fn exact_limit_retries_and_keeps_best_fit_below_user_ceiling() {
+        let cfg = ScreenshotConfig {
+            quality: 90,
+            max_size_mb: 1,
+            ..Default::default()
+        };
+        let mut tried = Vec::new();
+        let result = encode_under_limit(&cfg, |trial| {
+            tried.push(trial.quality);
+            Ok(vec![
+                trial.quality;
+                260_000 + usize::from(trial.quality) * 10_000
+            ])
+        })
+        .unwrap();
+        assert_eq!(tried[0], 90);
+        assert!(tried.contains(&74));
+        assert!(tried.iter().all(|q| *q <= 90));
+        assert_eq!(result.quality, 73);
+        assert_eq!(result.bytes.len(), 990_000);
+        assert_eq!(result.bytes[0], 73);
+        assert!(result.attempts <= 8);
+    }
+
+    #[test]
+    fn impossible_budget_fails_instead_of_returning_oversized_data() {
+        let cfg = ScreenshotConfig {
+            max_size_mb: 1,
+            ..Default::default()
+        };
+        let mut last = 0;
+        let result = encode_under_limit(&cfg, |trial| {
+            last = trial.quality;
+            Ok(vec![0; cfg.size_limit_bytes()])
+        });
+        assert!(result.is_err());
+        assert_eq!(last, 1);
     }
 
     fn parse_av1c_box(avif: &[u8]) -> (u8, bool, bool, bool) {

@@ -37,15 +37,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::backend::native_still::display::query_primary_display_summary;
 use crate::backend::obs::ObsBackend;
 use crate::backend::obs_setup::{
     SetupStatus, apply_obs_setup, build_setup_plan, check_setup_status,
     format_confirmation_message, sync_existing_websocket_credentials,
 };
 use crate::config::Config;
-use crate::core::autostart;
-use crate::core::gamebar;
 use crate::core::hotkeys::HotkeyRegistry;
 use crate::core::xbox_share::{self, GameInputShareGuard, ShareButtonEdge, XboxShareRuntimeStatus};
 use crate::core::{CoreController, FlareAction, UiCommand};
@@ -325,14 +322,14 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
                     "Flare — Setup Complete",
                     &format!(
                         "Isolated '{}' profile & scene collection are ready!\n\n\
-                         Encoder: {} (10-bit HDR, VBR {} kbps ≈ {} MB/min)\n\
+                         Encoder: {} (10-bit HDR, VBR {} kbps ≈ {:.0} MB/min)\n\
                          Resolution: {}x{} (auto-synced to HDR/SDR on launch)\n\
                          Captures Folder: {}\n\n\
-                         If OBS is already running, restart Flare or cycle Standby from the tray menu.",
+                         If OBS is already running, restart Flare or cycle Standby from the dashboard.",
                         plan.profile_name,
                         plan.hardware.encoder.display_name,
                         plan.video_bitrate_kbps,
-                        ((plan.video_bitrate_kbps + 192) * 60) / 8192,
+                        crate::config::estimated_video_mb(plan.video_bitrate_kbps, 60),
                         plan.hardware.display_width,
                         plan.hardware.display_height,
                         plan.output_dir.display(),
@@ -400,19 +397,8 @@ fn run_tray_app() -> Result<()> {
     let _ = SYSTEM_ACTION_TX.set(action_tx.clone());
     let (ui_tx, ui_rx) = std_mpsc::channel::<UiCommand>();
 
-    let initial_display = query_primary_display_summary();
-    let autostart_enabled = autostart::is_enabled();
-    let gamebar_overridden = gamebar::is_overridden();
-
     // Native Win32 system tray + dynamic hotkey registry (zero background polling)
-    let mut tray = TrayController::new(
-        cfg.hotkeys.clone(),
-        cfg.backend.obs.replay_buffer_seconds,
-        cfg.idle_mode,
-        &initial_display,
-        autostart_enabled,
-        gamebar_overridden,
-    )?;
+    let mut tray = TrayController::new(cfg.backend.obs.replay_buffer_seconds, cfg.idle_mode)?;
     let menu_map = Arc::new(tray.menu_actions());
     let hotkey_map = Arc::new(RwLock::new(HashMap::<u32, FlareAction>::new()));
     let mut hotkey_registry = HotkeyRegistry::new(hotkey_map.clone())?;
@@ -519,17 +505,10 @@ fn run_tray_app() -> Result<()> {
                     UiCommand::UpdateStatus(status) => {
                         tray.update_status(&status);
                     }
-                    UiCommand::UpdateDisplay(display) => {
-                        tray.update_display(&display);
-                    }
-                    UiCommand::UpdateIdleMode(mode) => {
-                        tray.update_idle_mode(mode);
-                    }
-                    UiCommand::UpdateAutoStart(enabled) => {
-                        tray.update_autostart(enabled);
-                    }
-                    UiCommand::UpdateGameBarOverride(overridden) => {
-                        tray.update_gamebar_override(overridden);
+                    UiCommand::ShowCapture(preview) => {
+                        if let Err(err) = ui::preview::show(preview) {
+                            warn!(error = %err, "Failed to display capture preview");
+                        }
                     }
                     UiCommand::UpdateReplayDuration(secs) => {
                         tray.update_replay_duration(secs);
@@ -538,7 +517,6 @@ fn run_tray_app() -> Result<()> {
                         if let Err(err) = hotkey_registry.apply_config(&new_hotkeys) {
                             warn!(error = %err, "Failed to update global hotkeys");
                         }
-                        tray.update_hotkeys(new_hotkeys);
                     }
                     UiCommand::RunBackendSetupPrompt => {
                         if let Ok(mut fresh_cfg) = Config::load_or_create() {
@@ -546,9 +524,11 @@ fn run_tray_app() -> Result<()> {
                             let _ = setup_action_tx.send(FlareAction::ReloadConfig);
                         }
                     }
-                    UiCommand::Quit => unsafe {
-                        PostQuitMessage(0);
-                    },
+                    UiCommand::Quit { after_preview } => {
+                        if !after_preview || !ui::preview::quit_on_dismissal() {
+                            unsafe { PostQuitMessage(0) };
+                        }
+                    }
                 }
             }
         }));

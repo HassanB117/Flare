@@ -27,14 +27,28 @@ pub fn format_replay_duration(seconds: u32) -> String {
     }
 }
 
-/// Calculates a generous OBS RAM ceiling (`RecRBSize` in MB) for the requested replay duration
-/// so high-bitrate 1440p/4K 10-bit HDR AV1/HEVC buffers never truncate early.
-pub fn recommended_replay_buffer_ram_mb(seconds: u32) -> u32 {
-    let clamped = clamp_replay_buffer_seconds(seconds);
-    // ~8 MB/s (~64 Mbps) headroom + 256 MB margin, rounded up to 256 MB increments, capped at 8 GB
-    let raw = clamped.saturating_mul(8).saturating_add(256);
-    let rounded = raw.div_ceil(256).saturating_mul(256);
-    rounded.clamp(512, 8192)
+pub const AUDIO_KBPS: u32 = 192;
+pub const VIDEO_PRESETS_MB: [u32; 3] = [75, 150, 300];
+
+/// Decimal MB/min for one video stream and Flare's single AAC track.
+pub const fn video_kbps_for_target(mb_per_min: u32) -> u32 {
+    mb_per_min * 8_000 / 60 - AUDIO_KBPS
+}
+
+pub fn estimated_video_mb(video_kbps: u32, seconds: u32) -> f64 {
+    (f64::from(video_kbps) + f64::from(AUDIO_KBPS)) * f64::from(seconds) / 8_000.0
+}
+
+pub fn peak_video_kbps(video_kbps: u32) -> u32 {
+    (video_kbps.saturating_mul(3) / 2).min(120_000)
+}
+
+/// Allow peak VBR plus audio for the full replay, a keyframe interval and 64 MB of headroom.
+pub fn recommended_replay_buffer_ram_mb(seconds: u32, video_kbps: u32) -> u32 {
+    let duration = clamp_replay_buffer_seconds(seconds) + 2;
+    let peak = peak_video_kbps(video_kbps) + AUDIO_KBPS;
+    let mb = (peak * duration).div_ceil(8_000) + 64;
+    (mb.div_ceil(64) * 64).clamp(128, 8192)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,9 +111,13 @@ pub enum ChromaSubsampling {
 pub struct ScreenshotConfig {
     /// Use native Windows Graphics Capture -> 10-bit HDR / SDR AVIF encoder (0% idle overhead).
     pub native_hdr_avif: bool,
-    /// Visual quality (1..=100, higher = better quality & larger file). Default: 98 (~1–5 MB for rich games).
+    /// Use FFmpeg's libaom still encoder when installed on PATH.
+    pub prefer_libaom: bool,
+    /// Highest AVIF quality to try before adapting to the size limit.
     pub quality: u8,
-    /// AV1 encoder speed preset (1 = slowest/smallest, 10 = fastest). Default: 6.
+    /// Exclusive file size limit in decimal megabytes, including the container.
+    pub max_size_mb: u16,
+    /// AV1 encoder speed preset (1 = slowest, 10 = fastest).
     pub speed: u8,
     /// Chroma subsampling ("420" or "444"). Default: "444".
     pub chroma_subsampling: ChromaSubsampling,
@@ -162,7 +180,7 @@ pub struct ObsConfig {
     pub stop_obs_on_exit: bool,
     /// Expected replay buffer duration in seconds (15s–15m, synced live to OBS profile).
     pub replay_buffer_seconds: u32,
-    /// Target video bitrate in kbps (default: 6500 kbps ≈ 50 MB/min including 192 kbps audio).
+    /// VBR video target excluding audio. Existing custom bitrates remain valid.
     pub video_bitrate_kbps: u32,
     /// Automatically sync the isolated `FlareCapture` OBS profile between HDR (`P010` / `2100PQ`)
     /// and SDR (`NV12` / `709`) to match Windows' active display mode before launching OBS.
@@ -225,12 +243,22 @@ impl Default for NotificationConfig {
     }
 }
 
+impl ScreenshotConfig {
+    pub const MAX_SIZE_MB: u16 = 100;
+
+    pub fn size_limit_bytes(&self) -> usize {
+        usize::from(self.max_size_mb.clamp(1, Self::MAX_SIZE_MB)) * 1_000_000
+    }
+}
+
 impl Default for ScreenshotConfig {
     fn default() -> Self {
         Self {
             native_hdr_avif: true,
-            quality: 98,
-            speed: 6,
+            prefer_libaom: true,
+            quality: 100,
+            max_size_mb: 8,
+            speed: 4,
             chroma_subsampling: ChromaSubsampling::Cs444,
             capture_cursor: false,
             fallback_to_backend: true,
@@ -251,7 +279,7 @@ impl Default for ObsConfig {
             auto_start_replay_buffer: true,
             stop_obs_on_exit: true,
             replay_buffer_seconds: 30,
-            video_bitrate_kbps: 6500,
+            video_bitrate_kbps: video_kbps_for_target(150),
             auto_match_display_hdr: true,
             auto_reconnect: true,
         }
@@ -301,6 +329,10 @@ impl Config {
             self.backend.obs.video_bitrate_kbps.clamp(1000, 100_000);
         self.xbox_share.long_press_ms = self.xbox_share.long_press_ms.clamp(250, 1500);
         self.screenshots.quality = self.screenshots.quality.clamp(1, 100);
+        self.screenshots.max_size_mb = self
+            .screenshots
+            .max_size_mb
+            .clamp(1, ScreenshotConfig::MAX_SIZE_MB);
         self.screenshots.speed = self.screenshots.speed.clamp(1, 10);
     }
 
@@ -341,8 +373,10 @@ mod tests {
             parsed.screenshots.chroma_subsampling,
             ChromaSubsampling::Cs444
         );
-        assert_eq!(parsed.screenshots.quality, 98);
-        assert_eq!(parsed.backend.obs.video_bitrate_kbps, 6500);
+        assert_eq!(parsed.screenshots.quality, 100);
+        assert_eq!(parsed.screenshots.speed, 4);
+        assert_eq!(parsed.screenshots.size_limit_bytes(), 8_000_000);
+        assert_eq!(parsed.backend.obs.video_bitrate_kbps, 19_808);
     }
 
     #[test]
@@ -356,6 +390,7 @@ capture_cursor = true
 "#;
         let parsed: Config = toml::from_str(raw).expect("parse screenshot overrides");
         assert_eq!(parsed.screenshots.quality, 92);
+        assert_eq!(parsed.screenshots.max_size_mb, 8);
         assert_eq!(parsed.screenshots.speed, 4);
         assert_eq!(
             parsed.screenshots.chroma_subsampling,
@@ -374,8 +409,27 @@ capture_cursor = true
         assert_eq!(format_replay_duration(90), "1m 30s");
         assert_eq!(format_replay_duration(300), "5m");
         assert_eq!(format_replay_duration(900), "15m");
-        assert_eq!(recommended_replay_buffer_ram_mb(15), 512);
-        assert_eq!(recommended_replay_buffer_ram_mb(30), 512);
-        assert!(recommended_replay_buffer_ram_mb(900) >= 7168);
+        assert_eq!(recommended_replay_buffer_ram_mb(15, 9_808), 128);
+        assert_eq!(recommended_replay_buffer_ram_mb(30, 19_808), 192);
+        assert_eq!(recommended_replay_buffer_ram_mb(900, 39_808), 6848);
+    }
+
+    #[test]
+    fn presets_budget_for_audio_and_roundtrip_through_existing_bitrate_field() {
+        for ((mb, kbps), ram) in VIDEO_PRESETS_MB
+            .into_iter()
+            .zip([9_808, 19_808, 39_808])
+            .zip([192, 320, 576])
+        {
+            assert_eq!(video_kbps_for_target(mb), kbps);
+            assert_eq!(estimated_video_mb(kbps, 60), f64::from(mb));
+            assert_eq!(estimated_video_mb(kbps, 90), f64::from(mb) * 1.5);
+            assert_eq!(recommended_replay_buffer_ram_mb(60, kbps), ram);
+            let mut config = Config::default();
+            config.backend.obs.video_bitrate_kbps = kbps;
+            let mut parsed: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            parsed.normalize();
+            assert_eq!(parsed.backend.obs.video_bitrate_kbps, kbps);
+        }
     }
 }

@@ -25,7 +25,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 
 use crate::config::{
-    Config, ObsConfig, clamp_replay_buffer_seconds, recommended_replay_buffer_ram_mb,
+    AUDIO_KBPS, Config, ObsConfig, clamp_replay_buffer_seconds, estimated_video_mb,
+    peak_video_kbps, recommended_replay_buffer_ram_mb,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +219,7 @@ pub fn format_confirmation_message(plan: &SetupPlan) -> String {
         "Set up FlareCapture in OBS Studio automatically?\n\n\
          Detected Hardware & Settings:\n\
          • GPU: {}\n\
-         • Encoder: {} (10-bit HDR, VBR {} kbps ≈ {} MB/min)\n\
+         • Encoder: {} (10-bit HDR, VBR {} kbps ≈ {:.0} MB/min)\n\
          • Display: {}x{} @ {} Hz -> 60 fps (P010, Rec. 2100 PQ)\n\
          • Replay Buffer: {}s in RAM (Fragmented MP4)\n\
          • Captures Folder: {}\n\
@@ -229,7 +230,7 @@ pub fn format_confirmation_message(plan: &SetupPlan) -> String {
         plan.hardware.gpu_name,
         plan.hardware.encoder.display_name,
         plan.video_bitrate_kbps,
-        ((plan.video_bitrate_kbps + 192) * 60) / 8192,
+        estimated_video_mb(plan.video_bitrate_kbps, 60),
         plan.hardware.display_width,
         plan.hardware.display_height,
         plan.hardware.display_hz,
@@ -633,7 +634,11 @@ pub fn sync_flare_profile_rec_path(profile_name: &str, output_dir: &Path) -> Res
 
 /// Syncs ONLY the isolated `FlareCapture` profile's `basic.ini` replay buffer duration
 /// (`RecRBTime`) and scaled RAM ceiling (`RecRBSize`) for durations between 15s and 15m.
-pub fn sync_flare_profile_replay_buffer(profile_name: &str, seconds: u32) -> Result<bool> {
+pub fn sync_flare_profile_replay_buffer(
+    profile_name: &str,
+    seconds: u32,
+    bitrate_kbps: u32,
+) -> Result<bool> {
     let obs_dir = obs_config_dir()?;
     let ini_path = obs_dir
         .join("basic")
@@ -645,7 +650,7 @@ pub fn sync_flare_profile_replay_buffer(profile_name: &str, seconds: u32) -> Res
     }
 
     let clamped = clamp_replay_buffer_seconds(seconds);
-    let ram_mb = recommended_replay_buffer_ram_mb(clamped);
+    let ram_mb = recommended_replay_buffer_ram_mb(clamped, bitrate_kbps);
     let raw = fs::read_to_string(&ini_path)
         .with_context(|| format!("failed to read {}", ini_path.display()))?;
     let (patched, changed) = patch_basic_ini_replay_buffer(&raw, clamped, ram_mb);
@@ -704,11 +709,10 @@ pub fn sync_existing_websocket_credentials(obs_cfg: &mut ObsConfig) {
     }
 }
 
-/// Selects the optimal 10-bit hardware encoder for the detected GPU using VBR targeted to
-/// `bitrate_kbps` (default 6500 kbps ≈ 50 MB/min including 192 kbps audio).
+/// Selects the hardware encoder and applies the video-only VBR target.
 pub fn choose_encoder(vendor: GpuVendor, gpu_name: &str, bitrate_kbps: u32) -> RecommendedEncoder {
     let bitrate = bitrate_kbps.clamp(1000, 100_000);
-    let max_bitrate = (bitrate.saturating_mul(3) / 2).min(120_000);
+    let max_bitrate = peak_video_kbps(bitrate);
     let upper = gpu_name.to_ascii_uppercase();
     match vendor {
         GpuVendor::Amd => {
@@ -843,23 +847,36 @@ pub fn sync_flare_profile_video_bitrate(profile_name: &str, bitrate_kbps: u32) -
         .join("profiles")
         .join(profile_name)
         .join("recordEncoder.json");
-    if !enc_path.exists() {
+    sync_encoder_file(&enc_path, bitrate_kbps)
+}
+
+/// Only change rate control fields. Preserve the configured encoder's other options.
+pub(super) fn sync_encoder_file(enc_path: &Path, bitrate_kbps: u32) -> Result<bool> {
+    let raw = fs::read_to_string(enc_path)
+        .with_context(|| format!("failed to read {}", enc_path.display()))?;
+    let mut settings: serde_json::Map<String, Value> =
+        serde_json::from_str(&raw).context("Invalid OBS recording encoder settings")?;
+    let bitrate = bitrate_kbps.clamp(1000, 100_000);
+    let peak = peak_video_kbps(bitrate);
+    if settings.get("rate_control") == Some(&json!("VBR"))
+        && settings.get("bitrate") == Some(&json!(bitrate))
+        && settings.get("max_bitrate") == Some(&json!(peak))
+    {
         return Ok(false);
     }
 
-    let (vendor, gpu_name) = detect_primary_gpu();
-    let enc = choose_encoder(vendor, &gpu_name, bitrate_kbps);
-    let existing = fs::read_to_string(&enc_path).ok();
-    if existing.as_deref() == Some(enc.record_encoder_json.as_str()) {
-        return Ok(false);
+    settings.insert("rate_control".into(), json!("VBR"));
+    settings.insert("bitrate".into(), json!(bitrate));
+    settings.insert("max_bitrate".into(), json!(peak));
+    let tmp = enc_path.with_extension("json.flare-tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)?;
+    if let Err(err) = fs::rename(&tmp, enc_path) {
+        let _ = fs::remove_file(tmp);
+        return Err(err).with_context(|| format!("failed to update {}", enc_path.display()));
     }
-
-    fs::write(&enc_path, &enc.record_encoder_json)
-        .with_context(|| format!("failed to update {}", enc_path.display()))?;
     info!(
-        profile = profile_name,
-        encoder = enc.obs_encoder_id,
-        bitrate_kbps = bitrate_kbps.clamp(1000, 100_000),
+        path = %enc_path.display(),
+        bitrate_kbps = bitrate,
         "Synced isolated FlareCapture video encoder target bitrate"
     );
     Ok(true)
@@ -908,7 +925,7 @@ pub fn render_basic_ini(plan: &SetupPlan) -> String {
          RecRBSuffix=\r\n\
          Rescale=false\r\n\
          RecRescale=false\r\n\
-         Track1Bitrate=192\r\n\
+         Track1Bitrate={AUDIO_KBPS}\r\n\
          Track1Name=Desktop\r\n\
          \r\n\
          [Audio]\r\n\
@@ -924,7 +941,8 @@ pub fn render_basic_ini(plan: &SetupPlan) -> String {
         staging = staging_path,
         encoder = plan.hardware.encoder.obs_encoder_id,
         rb_sec = clamp_replay_buffer_seconds(plan.replay_buffer_seconds),
-        rb_ram_mb = recommended_replay_buffer_ram_mb(plan.replay_buffer_seconds),
+        rb_ram_mb =
+            recommended_replay_buffer_ram_mb(plan.replay_buffer_seconds, plan.video_bitrate_kbps),
     )
 }
 
@@ -1201,12 +1219,41 @@ mod tests {
     }
 
     #[test]
+    fn live_preset_changes_only_bitrate_fields_and_rejects_invalid_json() {
+        let path = PathBuf::from(format!("target/test-encoder-{}.json", std::process::id()));
+        fs::write(
+            &path,
+            r#"{"rate_control":"VBR","bitrate":9808,"preset":"quality","custom":{"value":7}}"#,
+        )
+        .unwrap();
+        assert!(sync_encoder_file(&path, 39808).unwrap());
+        let updated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(updated["bitrate"], 39808);
+        assert_eq!(updated["max_bitrate"], 59712);
+        assert_eq!(updated["preset"], "quality");
+        assert_eq!(updated["custom"]["value"], 7);
+        assert!(!sync_encoder_file(&path, 39808).unwrap());
+        fs::write(&path, "invalid").unwrap();
+        assert!(sync_encoder_file(&path, 9808).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn picks_amd_av1_for_rx_9060_xt() {
-        let enc = choose_encoder(GpuVendor::Amd, "AMD Radeon RX 9060 XT", 6500);
-        assert_eq!(enc.obs_encoder_id, "av1_texture_amf");
-        assert!(enc.record_encoder_json.contains("\"VBR\""));
-        assert!(enc.record_encoder_json.contains("6500"));
-        assert!(enc.record_encoder_json.contains("\"quality\""));
+        for (mb, target, peak) in [(75, 9808, 14712), (150, 19808, 29712), (300, 39808, 59712)] {
+            let enc = choose_encoder(
+                GpuVendor::Amd,
+                "AMD Radeon RX 9060 XT",
+                crate::config::video_kbps_for_target(mb),
+            );
+            assert_eq!(enc.obs_encoder_id, "av1_texture_amf");
+            let json: Value = serde_json::from_str(&enc.record_encoder_json).unwrap();
+            assert_eq!(json["rate_control"], "VBR");
+            assert_eq!(json["bitrate"], target);
+            assert_eq!(json["max_bitrate"], peak);
+            assert_eq!(json["preset"], "quality");
+        }
     }
 
     #[test]
@@ -1259,7 +1306,7 @@ mod tests {
             hardware: DetectedHardware {
                 gpu_name: "AMD Radeon RX 9060 XT".to_string(),
                 gpu_vendor: GpuVendor::Amd,
-                encoder: choose_encoder(GpuVendor::Amd, "AMD Radeon RX 9060 XT", 6500),
+                encoder: choose_encoder(GpuVendor::Amd, "AMD Radeon RX 9060 XT", 19808),
                 display_width: 2560,
                 display_height: 1440,
                 display_hz: 180,
@@ -1272,12 +1319,16 @@ mod tests {
             output_dir: PathBuf::from("captures"),
             staging_dir: PathBuf::from("captures/_staging"),
             replay_buffer_seconds: 30,
-            video_bitrate_kbps: 6500,
+            video_bitrate_kbps: 19808,
             ws_existing_enabled: true,
             ws_port: 4455,
             obs_currently_running: false,
         };
         let ini = render_basic_ini(&plan);
+        assert!(ini.contains("Track1Bitrate=192\r\n"));
+        assert!(ini.contains("RecRBSize=192\r\n"));
+        assert!(ini.contains("OutputCX=2560\r\nOutputCY=1440\r\n"));
+        assert!(format_confirmation_message(&plan).contains("150 MB/min"));
         assert!(ini.contains("FPSType=1\r\n"));
         assert!(ini.contains("FPSCommon=60\r\n"));
         assert!(ini.contains("FPSInt=60\r\n"));

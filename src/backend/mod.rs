@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
+/// Resolve an absolute executable for local AVIF encoding and capture thumbnails.
+pub(crate) fn ffmpeg_path() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("ffmpeg.exe"))
+        .find(|exe| exe.is_file())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackendStatus {
     Standby,
@@ -22,6 +30,15 @@ pub enum BackendStatus {
         replay_active: bool,
         recording_active: bool,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoUpdate {
+    #[default]
+    Current,
+    AfterRecording,
+    OnConnect,
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +83,8 @@ pub trait CaptureBackend: Send + Sync {
     async fn sync_config(&mut self, _cfg: &crate::config::Config) {}
 
     async fn set_replay_buffer(&mut self, enabled: bool) -> Result<(), BackendError>;
-    async fn set_replay_buffer_duration(&mut self, seconds: u32) -> Result<(), BackendError>;
+    /// Apply bitrate, replay duration and memory as a single output change.
+    async fn apply_video_settings(&mut self) -> Result<VideoUpdate, BackendError>;
     async fn save_replay(&mut self) -> Result<(), BackendError>;
 
     async fn start_recording(&mut self) -> Result<(), BackendError>;

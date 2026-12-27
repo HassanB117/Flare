@@ -1,12 +1,29 @@
-//! Subtle native Windows 11 toast notifications (`tauri-winrt-notification`)
-//! and async Win32 sound cues (`PlaySoundW`).
+//! Capture previews, Windows status toasts, and asynchronous sound cues.
 
 use tauri_winrt_notification::{Duration, Toast};
 use tracing::debug;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows::core::PCWSTR;
 
+use super::preview::{CaptureKind, Preview};
 use crate::config::NotificationConfig;
+use crate::core::UiCommand;
+
+pub async fn capture_saved(
+    cfg: &NotificationConfig,
+    ui: &(dyn Fn(UiCommand) + Send + Sync),
+    kind: CaptureKind,
+    game: &str,
+    path: &std::path::Path,
+) {
+    if cfg.sound {
+        play_cue(CueKind::Capture);
+    }
+    if cfg.toast {
+        let preview = Preview::new(kind, game, path).await;
+        ui(UiCommand::ShowCapture(preview));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CueKind {
@@ -47,5 +64,25 @@ fn play_cue(cue: CueKind) {
             None,
             SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_notifications_skip_preview() {
+        capture_saved(
+            &NotificationConfig {
+                toast: false,
+                sound: false,
+            },
+            &|_| panic!("disabled notifications should never send a UI command"),
+            CaptureKind::Replay,
+            "Desktop",
+            std::path::Path::new("replay.mp4"),
+        )
+        .await;
     }
 }
