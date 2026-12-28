@@ -27,14 +27,14 @@ use crate::backend::obs_setup::{SetupStatus, check_setup_status};
 use crate::backend::{BackendEvent, BackendStatus, CaptureBackend, VideoUpdate};
 use crate::config::{Config, HotkeyConfig, IdleMode, ScreenshotConfig, format_replay_duration};
 use crate::core::active_game::{detect_active_game, detect_fullscreen_game_for_hwnd};
-use crate::core::organizer::{organize_capture_async, reserve_capture_path};
+use crate::core::organizer::{capture_directory, organize_capture_async, reserve_capture_path};
 use crate::core::xbox_share::XboxShareRuntimeStatus;
 use crate::ui::ipc::{
     DashboardProcessHandle, DashboardSnapshot, HostToUiMessage, SimpleDashboardAction,
     UiToHostMessage,
 };
 use crate::ui::notify::{self, CueKind};
-use crate::ui::preview::{CaptureKind, Preview};
+use crate::ui::preview::{CaptureKind, Preview, Thumbnail};
 
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 6;
 
@@ -140,6 +140,10 @@ impl CoreController {
         }
     }
 
+    fn notify(&self, title: &str, body: &str, cue: CueKind) {
+        notify::notify_message(&self.config.notifications, &*self.ui_tx, title, body, cue);
+    }
+
     fn build_dashboard_snapshot(&self) -> DashboardSnapshot {
         let (obs_setup_ready, obs_missing_items) =
             match check_setup_status(&self.config.backend.obs) {
@@ -149,7 +153,12 @@ impl CoreController {
             };
 
         DashboardSnapshot {
+            sound_available: crate::ui::sound::available(),
             status: self.last_status.clone(),
+            recording_started: self
+                .active_recording
+                .as_ref()
+                .map(|(_, time)| time.timestamp()),
             video_update: self.video_update.clone(),
             display: self.last_display.clone(),
             config: self.config.clone(),
@@ -193,6 +202,10 @@ impl CoreController {
         let tx = self.action_tx.clone();
         match DashboardProcessHandle::spawn(snap, move |msg| {
             let action = match msg {
+                UiToHostMessage::PreviewSound { pack, cue, volume } => {
+                    crate::ui::sound::preview(pack, cue, volume);
+                    return;
+                }
                 UiToHostMessage::TriggerAction(simple) => match simple {
                     SimpleDashboardAction::SaveReplay => FlareAction::SaveReplay,
                     SimpleDashboardAction::ToggleRecording => FlareAction::ToggleRecording,
@@ -218,12 +231,7 @@ impl CoreController {
             }
             Err(err) => {
                 error!(error = %err, "Failed to open Flare Dashboard window");
-                notify::notify_message(
-                    &self.config.notifications,
-                    "Flare — Dashboard Error",
-                    &err.to_string(),
-                    CueKind::Error,
-                );
+                self.notify("Flare — Dashboard Error", &err.to_string(), CueKind::Error);
             }
         }
     }
@@ -250,8 +258,7 @@ impl CoreController {
             self.set_ui_status(BackendStatus::Standby);
         } else if let Err(err) = self.backend.start().await {
             warn!(error = %err, "Initial capture backend startup failed");
-            notify::notify_message(
-                &self.config.notifications,
+            self.notify(
                 "Flare — Capture Engine Offline",
                 &format!(
                     "{err}. Right-click the Flare tray icon and select 'Setup / Reset OBS Profile...'."
@@ -338,10 +345,10 @@ impl CoreController {
             .active_recording
             .take()
             .unwrap_or_else(|| (detect_active_game(), Local::now()));
-        let out_dir = self.config.output_dir.clone();
+        let out_dir = capture_directory(&self.config, &game);
         let notifications = self.config.notifications.clone();
         async move {
-            match organize_capture_async(path, out_dir, game.clone(), ts).await {
+            match organize_capture_async(path, out_dir, ts).await {
                 Ok(dest) => {
                     info!(path = %dest.display(), "Organized recording");
                     notify::capture_saved(
@@ -357,6 +364,7 @@ impl CoreController {
                     error!(error = %err, "Failed to organize recording");
                     notify::notify_message(
                         &notifications,
+                        &*ui,
                         "Flare — Recording Move Error",
                         &err.to_string(),
                         CueKind::Error,
@@ -375,23 +383,17 @@ impl CoreController {
             Ok(()) => {
                 if let Some(game) = reason_game {
                     let dur = format_replay_duration(self.config.backend.obs.replay_buffer_seconds);
-                    notify::notify_message(
-                        &self.config.notifications,
+                    self.notify(
                         "Flare — Engine Awake",
                         &format!("Detected {game} — {dur} replay buffer active."),
-                        CueKind::Capture,
+                        CueKind::Status,
                     );
                 }
                 true
             }
             Err(err) => {
                 warn!(error = %err, "Failed to wake capture engine");
-                notify::notify_message(
-                    &self.config.notifications,
-                    "Flare — Wake Failed",
-                    &err.to_string(),
-                    CueKind::Error,
-                );
+                self.notify("Flare — Wake Failed", &err.to_string(), CueKind::Error);
                 if self.config.idle_mode == IdleMode::OnDemand {
                     self.in_standby = true;
                     self.set_ui_status(BackendStatus::Standby);
@@ -411,11 +413,10 @@ impl CoreController {
         info!("Capture engine entered Standby mode");
 
         if notify_user && !finished_recording {
-            notify::notify_message(
-                &self.config.notifications,
+            self.notify(
                 "Flare — Standby Mode",
                 "Capture engine paused to save power. HDR/SDR screenshots stay active.",
-                CueKind::Capture,
+                CueKind::Status,
             );
         }
     }
@@ -459,11 +460,10 @@ impl CoreController {
         match self.backend.start().await {
             Ok(()) => {
                 info!(attempt, "Reconnected to capture backend");
-                notify::notify_message(
-                    &self.config.notifications,
+                self.notify(
                     "Flare — Reconnected",
                     "Capture engine connection restored.",
-                    CueKind::Capture,
+                    CueKind::Status,
                 );
             }
             Err(err) => {
@@ -478,8 +478,7 @@ impl CoreController {
                     });
                 } else {
                     self.set_ui_status(BackendStatus::Disconnected);
-                    notify::notify_message(
-                        &self.config.notifications,
+                    self.notify(
                         "Flare — Capture Engine Offline",
                         "Automatic reconnect stopped after 6 attempts. Left-click the tray icon and choose Wake Capture Engine.",
                         CueKind::Error,
@@ -494,8 +493,7 @@ impl CoreController {
             Ok(state) => state,
             Err(err) => {
                 warn!(error = %err, "Unable to apply video settings");
-                notify::notify_message(
-                    &self.config.notifications,
+                self.notify(
                     "Flare — Video settings not applied",
                     &err.to_string(),
                     CueKind::Error,
@@ -599,17 +597,11 @@ impl CoreController {
                         } else {
                             "Restored default Windows Xbox Game Bar capture settings."
                         };
-                        notify::notify_message(
-                            &self.config.notifications,
-                            "Flare — Xbox Game Bar",
-                            msg,
-                            CueKind::Capture,
-                        );
+                        self.notify("Flare — Xbox Game Bar", msg, CueKind::Status);
                     }
                     Err(err) => {
                         error!(error = %err, "Failed to toggle Xbox Game Bar override");
-                        notify::notify_message(
-                            &self.config.notifications,
+                        self.notify(
                             "Flare — Game Bar Override Error",
                             &err.to_string(),
                             CueKind::Error,
@@ -620,11 +612,10 @@ impl CoreController {
             FlareAction::SaveReplay => {
                 if self.in_standby {
                     if self.wake_engine(None).await {
-                        notify::notify_message(
-                            &self.config.notifications,
+                        self.notify(
                             "Flare — Replay Buffer Started",
                             "Capture engine woke from standby and is now buffering.",
-                            CueKind::Capture,
+                            CueKind::Status,
                         );
                     }
                     return true;
@@ -637,12 +628,7 @@ impl CoreController {
                 if let Err(err) = self.backend.save_replay().await {
                     self.pending_replays.pop_back();
                     error!(error = %err, "Failed to save replay clip");
-                    notify::notify_message(
-                        &self.config.notifications,
-                        "Flare — Replay Failed",
-                        &err.to_string(),
-                        CueKind::Error,
-                    );
+                    self.notify("Flare — Replay Failed", &err.to_string(), CueKind::Error);
                 }
             }
             FlareAction::ToggleRecording => {
@@ -658,8 +644,7 @@ impl CoreController {
                         info!("Stopping active recording");
                         if let Err(err) = self.backend.stop_recording().await {
                             error!(error = %err, "Failed to stop recording");
-                            notify::notify_message(
-                                &self.config.notifications,
+                            self.notify(
                                 "Flare — Recording Error",
                                 &err.to_string(),
                                 CueKind::Error,
@@ -677,18 +662,16 @@ impl CoreController {
                         self.active_recording = Some((game.clone(), ts));
                         match self.backend.start_recording().await {
                             Ok(()) => {
-                                notify::notify_message(
-                                    &self.config.notifications,
+                                self.notify(
                                     "Flare — Recording Started",
                                     &format!("Capturing {game}"),
-                                    CueKind::Capture,
+                                    CueKind::RecordingStarted,
                                 );
                             }
                             Err(err) => {
                                 self.active_recording = None;
                                 error!(error = %err, "Failed to start recording");
-                                notify::notify_message(
-                                    &self.config.notifications,
+                                self.notify(
                                     "Flare — Recording Error",
                                     &err.to_string(),
                                     CueKind::Error,
@@ -697,8 +680,7 @@ impl CoreController {
                         }
                     }
                     _ => {
-                        notify::notify_message(
-                            &self.config.notifications,
+                        self.notify(
                             "Flare — Engine Disconnected",
                             "Capture backend is not connected yet.",
                             CueKind::Error,
@@ -720,8 +702,7 @@ impl CoreController {
                         let target = !replay_active;
                         if let Err(err) = self.backend.set_replay_buffer(target).await {
                             error!(error = %err, "Failed to toggle replay buffer");
-                            notify::notify_message(
-                                &self.config.notifications,
+                            self.notify(
                                 "Flare — Replay Buffer Error",
                                 &err.to_string(),
                                 CueKind::Error,
@@ -731,8 +712,7 @@ impl CoreController {
                     _ => {
                         self.reconnect_deadline = None;
                         if let Err(err) = self.backend.start().await {
-                            notify::notify_message(
-                                &self.config.notifications,
+                            self.notify(
                                 "Flare — Reconnect Failed",
                                 &err.to_string(),
                                 CueKind::Error,
@@ -766,22 +746,20 @@ impl CoreController {
                 match next_mode {
                     IdleMode::AlwaysReady => {
                         self.standby_deadline = None;
-                        notify::notify_message(
-                            &self.config.notifications,
+                        self.notify(
                             "Flare — Always Ready Mode",
                             "Capture engine will stay ready in the background.",
-                            CueKind::Capture,
+                            CueKind::Status,
                         );
                         if self.in_standby {
                             self.wake_engine(None).await;
                         }
                     }
                     IdleMode::OnDemand => {
-                        notify::notify_message(
-                            &self.config.notifications,
+                        self.notify(
                             "Flare — On-Demand Mode",
                             "Capture engine wakes automatically for fullscreen games and sleeps when idle.",
-                            CueKind::Capture,
+                            CueKind::Status,
                         );
                         if !self.in_standby
                             && !matches!(
@@ -807,21 +785,11 @@ impl CoreController {
                         } else {
                             "Removed Flare from Windows startup."
                         };
-                        notify::notify_message(
-                            &self.config.notifications,
-                            "Flare — Start with Windows",
-                            msg,
-                            CueKind::Capture,
-                        );
+                        self.notify("Flare — Start with Windows", msg, CueKind::Status);
                     }
                     Err(err) => {
                         error!(error = %err, "Failed to update Windows startup setting");
-                        notify::notify_message(
-                            &self.config.notifications,
-                            "Flare — Startup Error",
-                            &err.to_string(),
-                            CueKind::Error,
-                        );
+                        self.notify("Flare — Startup Error", &err.to_string(), CueKind::Error);
                     }
                 }
             }
@@ -874,12 +842,7 @@ impl CoreController {
                         .backend
                         .display_color_mismatch_hint(summary.hdr_enabled)
                 {
-                    notify::notify_message(
-                        &self.config.notifications,
-                        "Flare — Display HDR Mode Changed",
-                        &hint,
-                        CueKind::Capture,
-                    );
+                    self.notify("Flare — Display HDR Mode Changed", &hint, CueKind::Status);
                 }
             }
             FlareAction::OpenCapturesFolder => {
@@ -920,21 +883,15 @@ impl CoreController {
                         let _ = self.wake_engine(None).await;
                     }
                     self.push_dashboard_snapshot();
-                    notify::notify_message(
-                        &self.config.notifications,
+                    self.notify(
                         "Flare — Config Reloaded",
                         "Updated hotkeys, screenshot, OBS, and idle settings.",
-                        CueKind::Capture,
+                        CueKind::Status,
                     );
                 }
                 Err(err) => {
                     error!(error = %err, "Failed to reload config.toml");
-                    notify::notify_message(
-                        &self.config.notifications,
-                        "Flare — Config Error",
-                        &err.to_string(),
-                        CueKind::Error,
-                    );
+                    self.notify("Flare — Config Error", &err.to_string(), CueKind::Error);
                 }
             },
             FlareAction::RunBackendSetup => {
@@ -961,11 +918,12 @@ impl CoreController {
     async fn handle_take_screenshot(&mut self) {
         let game = detect_active_game();
         let ts = Local::now();
+        let out_dir = capture_directory(&self.config, &game);
 
         if self.config.screenshots.native_hdr_avif {
             let fg_hwnd = current_foreground_hwnd();
             let capture_cursor = self.config.screenshots.capture_cursor;
-            let reserved = reserve_capture_path(&self.config.output_dir, &game, ts, "avif");
+            let reserved = reserve_capture_path(&out_dir, ts, "avif");
             info!(
                 game = %game,
                 path = %reserved.path().display(),
@@ -978,8 +936,11 @@ impl CoreController {
 
             match capture_res {
                 Ok(Ok(captured)) => {
+                    let show_preview = self.config.notifications.toast;
                     self.queue_screenshot(game, move |config| {
-                        encode_and_save_avif(captured, reserved.path(), config)
+                        let preview = show_preview.then(|| Thumbnail::from_frame(&captured.frame));
+                        let saved = encode_and_save_avif(captured, reserved.path(), config)?;
+                        Ok((saved, preview))
                     });
                     return;
                 }
@@ -990,8 +951,7 @@ impl CoreController {
                         || self.in_standby
                         || !backend_ready
                     {
-                        notify::notify_message(
-                            &self.config.notifications,
+                        self.notify(
                             "Flare — Screenshot Failed",
                             &err.to_string(),
                             CueKind::Error,
@@ -1007,8 +967,7 @@ impl CoreController {
                         || self.in_standby
                         || !backend_ready
                     {
-                        notify::notify_message(
-                            &self.config.notifications,
+                        self.notify(
                             "Flare — Screenshot Failed",
                             &join_err.to_string(),
                             CueKind::Error,
@@ -1019,12 +978,12 @@ impl CoreController {
             }
         }
 
-        let staged = reserve_capture_path(&self.config.output_dir, &game, ts, "png.tmp");
+        let staged = reserve_capture_path(&out_dir, ts, "png.tmp");
         info!(game = %game, path = %staged.path().display(), "Taking backend screenshot");
         match self.backend.take_screenshot(staged.path()).await {
             Ok(_) => {
-                let png = reserve_capture_path(&self.config.output_dir, &game, ts, "png");
-                let avif = reserve_capture_path(&self.config.output_dir, &game, ts, "avif");
+                let png = reserve_capture_path(&out_dir, ts, "png");
+                let avif = reserve_capture_path(&out_dir, ts, "avif");
                 self.queue_screenshot(game, move |config| {
                     let result =
                         finalize_backend_png(staged.path(), png.path(), avif.path(), config);
@@ -1033,14 +992,13 @@ impl CoreController {
                     {
                         warn!(error = %err, "Failed to remove staging PNG");
                     }
-                    result
+                    result.map(|saved| (saved, None))
                 });
             }
             Err(err) => {
                 let _ = tokio::fs::remove_file(staged.path()).await;
                 error!(error = %err, "Failed to take screenshot");
-                notify::notify_message(
-                    &self.config.notifications,
+                self.notify(
                     "Flare — Screenshot Failed",
                     &err.to_string(),
                     CueKind::Error,
@@ -1052,7 +1010,9 @@ impl CoreController {
     fn queue_screenshot(
         &self,
         game: String,
-        save: impl FnOnce(&ScreenshotConfig) -> anyhow::Result<NativeStillResult> + Send + 'static,
+        save: impl FnOnce(&ScreenshotConfig) -> anyhow::Result<(NativeStillResult, Option<Thumbnail>)>
+        + Send
+        + 'static,
     ) {
         let config = self.config.screenshots.clone();
         let notifications = self.config.notifications.clone();
@@ -1068,12 +1028,13 @@ impl CoreController {
                 .and_then(|result| result);
             drop(permit);
             match result {
-                Ok(res) => {
+                Ok((res, preview)) => {
                     let kind = CaptureKind::Screenshot {
                         hdr: res.is_hdr,
                         width: res.width,
                         height: res.height,
                         bytes: res.bytes_written,
+                        preview,
                     };
                     notify::capture_saved(&notifications, &*ui, kind, &game, &res.path).await;
                 }
@@ -1081,6 +1042,7 @@ impl CoreController {
                     error!(error = %err, "Failed to encode/save screenshot");
                     notify::notify_message(
                         &notifications,
+                        &*ui,
                         "Flare — Screenshot Encode Failed",
                         &err.to_string(),
                         CueKind::Error,
@@ -1143,11 +1105,11 @@ impl CoreController {
                     .pending_replays
                     .pop_front()
                     .unwrap_or_else(|| (detect_active_game(), Local::now()));
-                let out_dir = self.config.output_dir.clone();
+                let out_dir = capture_directory(&self.config, &game);
                 let notif_cfg = self.config.notifications.clone();
 
                 tokio::spawn(async move {
-                    match organize_capture_async(path, out_dir, game.clone(), ts).await {
+                    match organize_capture_async(path, out_dir, ts).await {
                         Ok(dest) => {
                             info!(path = %dest.display(), "Organized replay clip");
                             notify::capture_saved(
@@ -1163,6 +1125,7 @@ impl CoreController {
                             error!(error = %err, "Failed to organize replay clip");
                             notify::notify_message(
                                 &notif_cfg,
+                                &*ui,
                                 "Flare — Clip Move Error",
                                 &err.to_string(),
                                 CueKind::Error,
@@ -1180,12 +1143,7 @@ impl CoreController {
             }
             BackendEvent::Error(msg) => {
                 warn!(message = %msg, "Capture backend error");
-                notify::notify_message(
-                    &self.config.notifications,
-                    "Flare — Backend Error",
-                    &msg,
-                    CueKind::Error,
-                );
+                self.notify("Flare — Backend Error", &msg, CueKind::Error);
             }
         }
     }

@@ -57,6 +57,8 @@ pub struct Config {
     /// Root folder where Flare organizes clips, recordings, and screenshots.
     /// Defaults to `<User Videos>\Flare` and can be changed freely by the user.
     pub output_dir: PathBuf,
+    /// Create a subfolder for each game or app inside the captures folder.
+    pub organize_by_game: bool,
     pub hotkeys: HotkeyConfig,
     pub xbox_share: XboxShareConfig,
     pub notifications: NotificationConfig,
@@ -93,6 +95,28 @@ pub struct XboxShareConfig {
 pub struct NotificationConfig {
     pub toast: bool,
     pub sound: bool,
+    pub sound_pack: SoundPack,
+    pub volume: u8,
+    pub muted_cues: Vec<SoundCue>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundPack {
+    #[default]
+    Minimal,
+    Mechanical,
+    Digital,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundCue {
+    Screenshot,
+    Replay,
+    Start,
+    Stop,
+    Error,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -193,6 +217,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             output_dir: default_output_dir(),
+            organize_by_game: true,
             hotkeys: HotkeyConfig::default(),
             xbox_share: XboxShareConfig::default(),
             notifications: NotificationConfig::default(),
@@ -239,6 +264,9 @@ impl Default for NotificationConfig {
         Self {
             toast: true,
             sound: true,
+            sound_pack: SoundPack::default(),
+            volume: 70,
+            muted_cues: Vec::new(),
         }
     }
 }
@@ -323,6 +351,7 @@ impl Config {
 
     /// Clamps numeric config fields into their valid operating ranges.
     pub fn normalize(&mut self) {
+        self.notifications.volume = self.notifications.volume.min(100);
         self.backend.obs.replay_buffer_seconds =
             clamp_replay_buffer_seconds(self.backend.obs.replay_buffer_seconds);
         self.backend.obs.video_bitrate_kbps =
@@ -366,6 +395,7 @@ mod tests {
         let raw = r#"output_dir = "D:\\Captures\\Flare""#;
         let parsed: Config = toml::from_str(raw).expect("parse partial config");
         assert_eq!(parsed.output_dir, PathBuf::from(r"D:\Captures\Flare"));
+        assert!(parsed.organize_by_game);
         assert_eq!(parsed.backend.obs.profile, "FlareCapture");
         assert_eq!(parsed.backend.obs.collection, "FlareCapture");
         assert!(parsed.screenshots.native_hdr_avif);

@@ -2,8 +2,7 @@
 //!
 //! Safety guarantees:
 //! - Never modifies or overwrites any existing user OBS profile or scene collection.
-//! - Only writes inside `%APPDATA%\obs-studio\basic\profiles\<profile>\` and
-//!   `%APPDATA%\obs-studio\basic\scenes\<collection>.json`.
+//! - Installs the audio plugin in the shared OBS plugin folder when needed.
 //! - If `obs-websocket` is already enabled, preserves the user's port & password and syncs them
 //!   into Flare's `config.toml`; otherwise enables local WebSocket v5 with a generated password.
 
@@ -24,6 +23,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 
+use super::obs_audio_install;
 use crate::config::{
     AUDIO_KBPS, Config, ObsConfig, clamp_replay_buffer_seconds, estimated_video_mb,
     peak_video_kbps, recommended_replay_buffer_ram_mb,
@@ -70,6 +70,8 @@ pub struct SetupPlan {
     pub ws_existing_enabled: bool,
     pub ws_port: u16,
     pub obs_currently_running: bool,
+    pub install_audio_plugin: bool,
+    pub audio_plugin_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +103,13 @@ pub fn locate_obs_executable(configured: &Path) -> PathBuf {
     configured.to_path_buf()
 }
 
-/// Checks whether the isolated `FlareCapture` profile, scene collection, and WebSocket config exist.
+pub(super) fn uses_flare_audio(obs_cfg: &ObsConfig) -> bool {
+    obs_cfg.profile == "FlareCapture"
+        && obs_cfg.collection == "FlareCapture"
+        && matches!(obs_cfg.ws_host.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Checks the Flare profile, scene collection, WebSocket and audio plugin.
 pub fn check_setup_status(obs_cfg: &ObsConfig) -> Result<SetupStatus> {
     let obs_dir = obs_config_dir()?;
     let mut missing = Vec::new();
@@ -134,6 +142,11 @@ pub fn check_setup_status(obs_cfg: &ObsConfig) -> Result<SetupStatus> {
         .unwrap_or(false);
     if !ws_enabled {
         missing.push("OBS WebSocket v5 enabled".to_string());
+    }
+    if uses_flare_audio(obs_cfg)
+        && !obs_audio_install::ready(&locate_obs_executable(&obs_cfg.executable_path))?
+    {
+        missing.push(obs_audio_install::LABEL.into());
     }
 
     if missing.is_empty() {
@@ -170,6 +183,11 @@ pub fn build_setup_plan(cfg: &Config) -> Result<SetupPlan> {
         .unwrap_or(cfg.backend.obs.ws_port);
 
     let staging_dir = cfg.output_dir.join("_staging");
+    let obs_exe = locate_obs_executable(&cfg.backend.obs.executable_path);
+    let install_audio_plugin =
+        uses_flare_audio(&cfg.backend.obs) && !obs_audio_install::ready(&obs_exe)?;
+    let audio_plugin_only = install_audio_plugin
+        && matches!(check_setup_status(&cfg.backend.obs)?, SetupStatus::NeedsSetup{missing} if missing == [obs_audio_install::LABEL]);
 
     Ok(SetupPlan {
         hardware: DetectedHardware {
@@ -181,7 +199,7 @@ pub fn build_setup_plan(cfg: &Config) -> Result<SetupPlan> {
             display_hz,
             monitor_id,
         },
-        obs_exe: locate_obs_executable(&cfg.backend.obs.executable_path),
+        obs_exe,
         obs_config_dir: obs_dir,
         profile_name: cfg.backend.obs.profile.clone(),
         collection_name: cfg.backend.obs.collection.clone(),
@@ -192,54 +210,63 @@ pub fn build_setup_plan(cfg: &Config) -> Result<SetupPlan> {
         ws_existing_enabled,
         ws_port,
         obs_currently_running: is_obs_running(),
+        install_audio_plugin,
+        audio_plugin_only,
     })
 }
 
-/// Formats a concise, user-friendly confirmation summary for the native 1-click dialog.
-pub fn format_confirmation_message(plan: &SetupPlan) -> String {
-    let ws_line = if plan.ws_existing_enabled {
-        format!(
-            "OBS WebSocket v5: Already enabled on port {} (will reuse existing settings)",
-            plan.ws_port
-        )
+/// Only display metadata belongs in the setup dialog. Never pass through credentials.
+pub fn setup_summary(plan: &SetupPlan) -> Vec<(String, String)> {
+    let audio_row = (
+        "Capture audio".into(),
+        "Install win-capture-audio 2.4.0 to exclude Flare sounds".into(),
+    );
+    if plan.audio_plugin_only {
+        return vec![audio_row];
+    }
+    let hw = &plan.hardware;
+    let socket = if plan.ws_existing_enabled {
+        format!("Reuse existing settings on port {}", plan.ws_port)
     } else {
         format!(
-            "OBS WebSocket v5: Will enable locally on 127.0.0.1:{} with a generated password",
+            "Enable on 127.0.0.1:{} with a generated password",
             plan.ws_port
         )
     };
-
-    let running_warning = if plan.obs_currently_running {
-        "\n\nWARNING: OBS Studio is currently running. Please close OBS first before clicking Yes so OBS does not overwrite WebSocket settings on exit."
-    } else {
-        ""
-    };
-
-    format!(
-        "Set up FlareCapture in OBS Studio automatically?\n\n\
-         Detected Hardware & Settings:\n\
-         • GPU: {}\n\
-         • Encoder: {} (10-bit HDR, VBR {} kbps ≈ {:.0} MB/min)\n\
-         • Display: {}x{} @ {} Hz -> 60 fps (P010, Rec. 2100 PQ)\n\
-         • Replay Buffer: {}s in RAM (Fragmented MP4)\n\
-         • Captures Folder: {}\n\
-         • {}\n\n\
-         Safety: Only creates an isolated '{}' profile and scene collection. \
-         Your existing OBS profiles and scenes will NOT be modified.{}\n\n\
-         Click Yes to set up everything automatically.",
-        plan.hardware.gpu_name,
-        plan.hardware.encoder.display_name,
-        plan.video_bitrate_kbps,
-        estimated_video_mb(plan.video_bitrate_kbps, 60),
-        plan.hardware.display_width,
-        plan.hardware.display_height,
-        plan.hardware.display_hz,
-        plan.replay_buffer_seconds,
-        plan.output_dir.display(),
-        ws_line,
-        plan.profile_name,
-        running_warning,
-    )
+    let mut rows = vec![
+        ("Graphics card".into(), hw.gpu_name.clone()),
+        (
+            "Encoder".into(),
+            format!(
+                "{} · {:.0} MB/min",
+                hw.encoder.display_name,
+                estimated_video_mb(plan.video_bitrate_kbps, 60)
+            ),
+        ),
+        (
+            "Display".into(),
+            format!(
+                "{} × {} at {} Hz · 60 FPS capture",
+                hw.display_width, hw.display_height, hw.display_hz
+            ),
+        ),
+        (
+            "Replay buffer".into(),
+            format!(
+                "{} in memory · Fragmented MP4",
+                crate::config::format_replay_duration(plan.replay_buffer_seconds)
+            ),
+        ),
+        (
+            "Save location".into(),
+            plan.output_dir.display().to_string(),
+        ),
+        ("OBS WebSocket".into(), socket),
+    ];
+    if plan.install_audio_plugin {
+        rows.push(audio_row);
+    }
+    rows
 }
 
 /// Applies the one-click isolated `FlareCapture` setup and syncs Flare's `ObsConfig`.
@@ -248,6 +275,14 @@ pub fn apply_obs_setup(plan: &SetupPlan, obs_cfg: &mut ObsConfig) -> Result<()> 
         bail!(
             "OBS Studio is currently running. Please close OBS first so Flare can safely enable obs-websocket."
         );
+    }
+    if plan.install_audio_plugin {
+        obs_audio_install::install(&plan.obs_exe)?;
+    }
+    if plan.audio_plugin_only {
+        obs_cfg.executable_path = plan.obs_exe.clone();
+        sync_existing_websocket_credentials(obs_cfg);
+        return Ok(());
     }
 
     fs::create_dir_all(&plan.output_dir).with_context(|| {
@@ -1323,12 +1358,18 @@ mod tests {
             ws_existing_enabled: true,
             ws_port: 4455,
             obs_currently_running: false,
+            install_audio_plugin: false,
+            audio_plugin_only: false,
         };
         let ini = render_basic_ini(&plan);
         assert!(ini.contains("Track1Bitrate=192\r\n"));
         assert!(ini.contains("RecRBSize=192\r\n"));
         assert!(ini.contains("OutputCX=2560\r\nOutputCY=1440\r\n"));
-        assert!(format_confirmation_message(&plan).contains("150 MB/min"));
+        assert!(
+            setup_summary(&plan)
+                .iter()
+                .any(|(_, value)| value.contains("150 MB/min"))
+        );
         assert!(ini.contains("FPSType=1\r\n"));
         assert!(ini.contains("FPSCommon=60\r\n"));
         assert!(ini.contains("FPSInt=60\r\n"));

@@ -148,7 +148,7 @@ pub fn encode_and_save_avif(
     let width = captured.frame.width;
     let height = captured.frame.height;
 
-    let (encoded, is_hdr) = match captured.frame.pixels {
+    let (encoded, is_hdr, convert_ms) = match captured.frame.pixels {
         CapturedPixels::Rgba16Float(rgba16f) => {
             let yuv = convert_scrgb16f_to_bt2020_pq_10bit(
                 &rgba16f,
@@ -157,7 +157,8 @@ pub fn encode_and_save_avif(
                 config.chroma_subsampling,
             );
             drop(rgba16f);
-            (encode_hdr(&yuv, config)?, true)
+            let convert_ms = t_encode.elapsed().as_millis();
+            (encode_hdr(&yuv, config)?, true, convert_ms)
         }
         CapturedPixels::Bgra8Srgb(bgra8) => {
             let yuv = convert_bgra8_srgb_to_bt709_8bit(
@@ -167,7 +168,8 @@ pub fn encode_and_save_avif(
                 config.chroma_subsampling,
             );
             drop(bgra8);
-            (encode_sdr(&yuv, config)?, false)
+            let convert_ms = t_encode.elapsed().as_millis();
+            (encode_sdr(&yuv, config)?, false, convert_ms)
         }
     };
 
@@ -212,6 +214,8 @@ pub fn encode_and_save_avif(
         attempts = encoded.attempts,
         limit_bytes = config.size_limit_bytes(),
         capture_ms = captured.capture_ms,
+        convert_ms,
+        codec_ms = encode_ms - convert_ms,
         encode_ms,
         "Saved native AVIF screenshot"
     );

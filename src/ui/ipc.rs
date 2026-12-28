@@ -24,7 +24,11 @@ use crate::core::xbox_share::XboxShareRuntimeStatus;
 /// Complete live state snapshot pushed from the tray host to the dashboard UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
+    #[serde(default)]
+    pub sound_available: bool,
     pub status: BackendStatus,
+    #[serde(default)]
+    pub recording_started: Option<i64>,
     #[serde(default)]
     pub video_update: VideoUpdate,
     pub display: DisplayColorSummary,
@@ -63,6 +67,11 @@ pub enum SimpleDashboardAction {
 /// Messages sent from the dashboard child -> tray host over `stdout` (1 JSON line per message).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UiToHostMessage {
+    PreviewSound {
+        pack: crate::config::SoundPack,
+        cue: crate::config::SoundCue,
+        volume: u8,
+    },
     TriggerAction(SimpleDashboardAction),
     ApplyConfig(Box<Config>),
 }
@@ -189,10 +198,12 @@ mod tests {
     #[test]
     fn ipc_messages_roundtrip_json() {
         let snap = DashboardSnapshot {
+            sound_available: true,
+            recording_started: Some(1234),
             video_update: VideoUpdate::AfterRecording,
             status: BackendStatus::Ready {
                 replay_active: true,
-                recording_active: false,
+                recording_active: true,
             },
             display: DisplayColorSummary {
                 width: 2560,
@@ -214,7 +225,9 @@ mod tests {
         let host_msg = HostToUiMessage::Snapshot(Box::new(snap));
         let json = serde_json::to_string(&host_msg).expect("serialize host msg");
         let parsed: HostToUiMessage = serde_json::from_str(&json).expect("deserialize host msg");
-        assert!(matches!(parsed, HostToUiMessage::Snapshot(_)));
+        assert!(
+            matches!(parsed, HostToUiMessage::Snapshot(snapshot) if snapshot.recording_started == Some(1234))
+        );
 
         let ui_msg = UiToHostMessage::TriggerAction(SimpleDashboardAction::TakeScreenshot);
         let json2 = serde_json::to_string(&ui_msg).expect("serialize ui msg");

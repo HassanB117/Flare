@@ -21,7 +21,13 @@ struct Frame<'a, T> {
 }
 
 impl<T: Pod> Frame<'_, T> {
-    fn packet(&self, exe: &Path, cfg: &ScreenshotConfig, crf: u8) -> Result<Vec<u8>> {
+    fn packet(
+        &self,
+        exe: &Path,
+        cfg: &ScreenshotConfig,
+        crf: u8,
+        all_intra: bool,
+    ) -> Result<Vec<u8>> {
         let hdr = size_of::<T>() == 2;
         let format = match (cfg.chroma_subsampling, hdr) {
             (ChromaSubsampling::Cs444, true) => "yuv444p10le",
@@ -45,9 +51,17 @@ impl<T: Pod> Frame<'_, T> {
         } else {
             cfg.speed.clamp(1, 7) + 1
         };
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
-        let mut child = Command::new(exe)
-            .creation_flags(0x08000000 | 0x00004000) // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        // Below-normal priority can starve the encoder in CPU-bound games. Limit
+        // parallelism on the fast path instead so the game has CPU time too.
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = if all_intra {
+            cpus.div_ceil(2).min(8)
+        } else {
+            cpus.min(16)
+        };
+        let mut command = Command::new(exe);
+        command
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .args([
                 "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", format,
             ])
@@ -66,7 +80,11 @@ impl<T: Pod> Frame<'_, T> {
             .args(["-i", "pipe:0", "-frames:v", "1", "-c:v", "libaom-av1"])
             // Reject implicit bit-depth or chroma conversion on older builds.
             .args(["-pix_fmt", &format!("+{format}"), "-still-picture", "1"])
-            .args(["-b:v", "0", "-row-mt", "1", "-tiles", tiles])
+            .args(["-b:v", "0", "-row-mt", "1", "-tiles", tiles]);
+        if all_intra {
+            command.args(["-usage", "allintra"]);
+        }
+        let mut child = command
             .args([
                 "-cpu-used",
                 &speed.to_string(),
@@ -145,7 +163,7 @@ impl<T: Pod> Frame<'_, T> {
             / (self.width * self.height) as u64) as usize;
         while low < high {
             let mid = (low + high) / 2;
-            if preview.packet(exe, cfg, mid)?.len() < budget {
+            if preview.packet(exe, cfg, mid, false)?.len() < budget {
                 high = mid;
             } else {
                 low = mid + 1;
@@ -172,14 +190,32 @@ pub(super) fn try_encode<T: Pod>(
         planes,
     };
     let first = ((100 - cfg.quality.clamp(1, 100)) as u16 * 63).div_ceil(99) as u8;
+    let limit = cfg.size_limit_bytes();
+    // All-intra trades compression efficiency for speed, with identical decoded
+    // planes at CRF 0. Retry the denser lossless mode before lowering quality
+    // if the file is too large, or if FFmpeg lacks all-intra support.
+    if first == 0
+        && let Ok(bytes) = frame.packet(&exe, cfg, 0, true).and_then(|obu| wrap(&obu))
+        && bytes.len() < limit
+    {
+        return Some(Ok(EncodedScreenshot {
+            encoder: "libaom-allintra",
+            bytes,
+            quality: 100,
+            attempts: 1,
+        }));
+    }
     let search = search_crf(
         first,
-        cfg.size_limit_bytes(),
-        |crf| wrap(&frame.packet(&exe, cfg, crf)?),
+        limit,
+        |crf| wrap(&frame.packet(&exe, cfg, crf, false)?),
         |low| frame.estimate(&exe, cfg, low),
     );
     match search {
-        Ok(Some(encoded)) => Some(Ok(encoded)),
+        Ok(Some(mut encoded)) => {
+            encoded.attempts += u8::from(first == 0);
+            Some(Ok(encoded))
+        }
         Ok(None) => Some(Err(anyhow::anyhow!(
             "No screenshot saved. Increase the {} MB limit to keep full resolution.",
             cfg.max_size_mb

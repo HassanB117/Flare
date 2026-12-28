@@ -17,7 +17,6 @@ use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
@@ -40,7 +39,7 @@ use windows::core::{PCWSTR, w};
 use crate::backend::obs::ObsBackend;
 use crate::backend::obs_setup::{
     SetupStatus, apply_obs_setup, build_setup_plan, check_setup_status,
-    format_confirmation_message, sync_existing_websocket_credentials,
+    sync_existing_websocket_credentials,
 };
 use crate::config::Config;
 use crate::core::hotkeys::HotkeyRegistry;
@@ -150,6 +149,30 @@ unsafe extern "system" fn event_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_ENTERIDLE
+        && wparam.0 == windows::Win32::UI::WindowsAndMessaging::MSGF_MENU as usize
+        && lparam.0 != 0
+    {
+        ui::tray::trim_frame(HWND(lparam.0 as *mut std::ffi::c_void));
+        return LRESULT(0);
+    }
+    // These structs are valid only during the synchronous Windows menu callback.
+    if lparam.0 != 0 && wparam.0 == 0 {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_MEASUREITEM
+            && ui::tray::measure(unsafe {
+                &mut *(lparam.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT)
+            })
+        {
+            return LRESULT(1);
+        }
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_DRAWITEM
+            && ui::tray::draw(unsafe {
+                &*(lparam.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT)
+            })
+        {
+            return LRESULT(1);
+        }
+    }
     if msg == WM_APP_UI_WAKE {
         UI_DRAIN_CALLBACK.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut()
@@ -304,12 +327,19 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
         }
     };
 
-    let msg = format_confirmation_message(&plan);
-    if !dialog::confirm_yes_no("Flare — One-Click OBS Setup", &msg) {
+    if !dialog::confirm_setup(&plan) {
         info!("User declined automatic OBS setup");
         return;
     }
 
+    // The dashboard may have changed preferences while the user reviewed the plan.
+    if interactive_force && Config::load_or_create().as_ref().ok() != Some(&*cfg) {
+        dialog::show_error(
+            "Flare — Settings changed",
+            "Reopen setup to review the latest settings before applying them.",
+        );
+        return;
+    }
     match apply_obs_setup(&plan, &mut cfg.backend.obs) {
         Ok(()) => {
             if let Ok(path) = Config::config_path()
@@ -317,24 +347,8 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
             {
                 warn!(error = %err, "Failed to save updated config.toml after OBS setup");
             }
-            if interactive_force {
-                dialog::show_info(
-                    "Flare — Setup Complete",
-                    &format!(
-                        "Isolated '{}' profile & scene collection are ready!\n\n\
-                         Encoder: {} (10-bit HDR, VBR {} kbps ≈ {:.0} MB/min)\n\
-                         Resolution: {}x{} (auto-synced to HDR/SDR on launch)\n\
-                         Captures Folder: {}\n\n\
-                         If OBS is already running, restart Flare or cycle Standby from the dashboard.",
-                        plan.profile_name,
-                        plan.hardware.encoder.display_name,
-                        plan.video_bitrate_kbps,
-                        crate::config::estimated_video_mb(plan.video_bitrate_kbps, 60),
-                        plan.hardware.display_width,
-                        plan.hardware.display_height,
-                        plan.output_dir.display(),
-                    ),
-                );
+            if interactive_force || (plan.install_audio_plugin && plan.obs_currently_running) {
+                dialog::setup_complete(&plan);
             }
         }
         Err(err) => {
@@ -355,6 +369,13 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--dialog") {
+        if let Err(err) = dialog::run_dialog_process() {
+            eprintln!("Flare dialog: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Dedicated on-demand Dashboard UI child process (`flare.exe --dashboard`).
     // Closing the window exits this child completely so Windows reclaims 100% of GPU/UI memory.
     if std::env::args().any(|arg| arg == "--dashboard") {
@@ -399,7 +420,6 @@ fn run_tray_app() -> Result<()> {
 
     // Native Win32 system tray + dynamic hotkey registry (zero background polling)
     let mut tray = TrayController::new(cfg.backend.obs.replay_buffer_seconds, cfg.idle_mode)?;
-    let menu_map = Arc::new(tray.menu_actions());
     let hotkey_map = Arc::new(RwLock::new(HashMap::<u32, FlareAction>::new()));
     let mut hotkey_registry = HotkeyRegistry::new(hotkey_map.clone())?;
     hotkey_registry.apply_config(&cfg.hotkeys)?;
@@ -455,20 +475,30 @@ fn run_tray_app() -> Result<()> {
                     ..
                 }
             );
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) && wake_hwnd_raw != 0
+            {
+                let owner = HWND(wake_hwnd_raw as *mut std::ffi::c_void);
+                match ui::tray::popup(owner) {
+                    Ok(Some(action)) => {
+                        let _ = tx.send(action);
+                    }
+                    Ok(None) => {}
+                    Err(err) => warn!(error=%err,"Could not open tray menu"),
+                }
+            }
             if open {
                 let _ = tx.send(FlareAction::OpenDashboard);
             }
         }));
     }
-    {
-        let tx = action_tx.clone();
-        let map = menu_map.clone();
-        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-            if let Some(action) = map.get(event.id()) {
-                let _ = tx.send(action.clone());
-            }
-        })));
-    }
+
     {
         let tx = action_tx.clone();
         let map = hotkey_map.clone();
@@ -498,6 +528,7 @@ fn run_tray_app() -> Result<()> {
 
     // Install UI-thread drain callback invoked directly by event_wnd_proc on WM_APP_UI_WAKE
     let setup_action_tx = action_tx.clone();
+    let mut setup_worker: Option<std::thread::JoinHandle<()>> = None;
     UI_DRAIN_CALLBACK.with(move |slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
             while let Ok(cmd) = ui_rx.try_recv() {
@@ -519,9 +550,18 @@ fn run_tray_app() -> Result<()> {
                         }
                     }
                     UiCommand::RunBackendSetupPrompt => {
-                        if let Ok(mut fresh_cfg) = Config::load_or_create() {
-                            run_one_click_obs_setup(&mut fresh_cfg, true);
-                            let _ = setup_action_tx.send(FlareAction::ReloadConfig);
+                        // A modal setup process must not stall global hotkeys or the tray pump.
+                        if setup_worker
+                            .as_ref()
+                            .is_none_or(|worker| worker.is_finished())
+                        {
+                            let tx = setup_action_tx.clone();
+                            setup_worker = Some(std::thread::spawn(move || {
+                                if let Ok(mut fresh_cfg) = Config::load_or_create() {
+                                    run_one_click_obs_setup(&mut fresh_cfg, true);
+                                    let _ = tx.send(FlareAction::ReloadConfig);
+                                }
+                            }));
                         }
                     }
                     UiCommand::Quit { after_preview } => {

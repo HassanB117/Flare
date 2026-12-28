@@ -1,5 +1,7 @@
 pub mod native_still;
 pub mod obs;
+mod obs_audio;
+mod obs_audio_install;
 pub mod obs_setup;
 
 use std::path::{Path, PathBuf};

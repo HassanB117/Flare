@@ -2,15 +2,32 @@
 
 Flare is a Windows 11 tray app for taking HDR screenshots, saving instant replays, and recording games with OBS Studio. It files captures by game and shows a small preview when each save completes.
 
-**[Download the v0.1.0 preview](https://github.com/HassanB117/Flare/releases/tag/v0.1.0)** · [Report a bug](https://github.com/HassanB117/Flare/issues/new)
+**[Download Flare v1.0.0 for Windows](https://github.com/HassanB117/Flare/releases/tag/v1.0.0)** · [Report a bug](https://github.com/HassanB117/Flare/issues/new)
 
 ## Getting started
 
 1. Install [OBS Studio](https://obsproject.com/download) for replays and recordings. Close OBS before the initial Flare setup so it can configure OBS WebSocket.
-2. Download `Flare-v0.1.0-windows-x64.zip` from the release, extract it, and run `flare.exe`. Flare appears in the Windows notification area.
-3. Accept the OBS setup prompt to create the dedicated `FlareCapture` profile and scene collection. Left-click the Flare tray icon to open the dashboard. The right-click menu includes **Open Captures Folder** and **Setup / Reset OBS Profile**.
+2. Download `Flare-v1.0.0-windows-x64.zip` from the release, extract it, and run `flare.exe`. Flare appears in the Windows notification area.
+3. Review the detected settings and select **Set up OBS** to create the dedicated `FlareCapture` profile and scene collection. Left-click the flame in the tray to open the dashboard. Right-click to take a screenshot, save a replay, start or stop recording, pause or resume the replay buffer, or switch the engine between standby and active.
 
-The preview build targets 64-bit Windows 11. Native screenshots also work when OBS is offline. FFmpeg on `PATH` is optional and enables thumbnails and fast AVIF encoding when it includes libaom.
+Flare targets 64-bit Windows 11. Native screenshots also work when OBS is offline. FFmpeg on `PATH` is optional and enables thumbnails and fast AVIF encoding when it includes libaom.
+
+## Dashboard
+
+- **Home** shows capture status, replay and recording controls, video settings and the output folder. The ring shows the configured replay length, then elapsed time during a Flare recording.
+- **Library** loads when opened. Search by filename or game, filter by media type and switch between grid and list views. Select a thumbnail to open it in the default Windows app. Use the three-dot menu to reveal or delete a file.
+- **Hotkeys** manages keyboard shortcuts and Xbox Share controls.
+- **Settings** groups storage, video and replay, screenshots and engine behavior.
+
+The tray flame turns orange when replay is ready and red while recording. Gray means the replay buffer is inactive. Hover over the icon for the current status.
+
+Flare shows temporary, click-through capture previews and status alerts on the active monitor. They don't appear in Windows Notification Center. Toggle desktop notifications under **Settings → General**.
+
+Under **Settings → Sound**, choose **Minimal** (default), **Mechanical** or **Digital**. Adjust the volume, preview each sound or mute individual cues for screenshots, replays, recording start, recording saved and errors. The sound packs are built into Flare.
+
+**Set up OBS** installs the audio plugin automatically so you can hear cues without recording them. Setup reuses a compatible installation or downloads the release ZIP and verifies its SHA-256 checksum. Windows may ask for administrator approval. If OBS is open during installation, restart it to load the plugin. [win-capture-audio 2.4.0](https://github.com/Ayrton09/win-capture-audio/releases/tag/2.4.0)
+
+Flare checks the local **FlareCapture** profile and collection before starting the replay buffer. It uses a single OBS mix that excludes Flare's process tree for both recording and replay. This process-based mix can include apps playing on other output devices. To avoid duplicate audio, leave the original **Desktop Audio** input muted while the filtered source is active. If Flare cannot verify isolation, it suspends notification sounds and previews for the session. **Settings → Sound** shows the current state. A microphone can still pick up sounds from speakers.
 
 ## Capture controls
 
@@ -20,9 +37,9 @@ The preview build targets 64-bit Windows 11. Native screenshots also work when O
 | Save the current replay | `Ctrl+Shift+F10` |
 | Start or stop recording | `Ctrl+Shift+F9` |
 
-Change shortcuts in the dashboard. When the **Xbox Game Bar override** is enabled, tap the controller's Share button for a screenshot or hold it for a replay. You can turn the override off in Settings.
+Change shortcuts in the dashboard. When the **Xbox Game Bar override** is enabled, tap the controller's Share button for a screenshot or hold it for a replay. You can turn the override off in **Hotkeys**.
 
-Captures go under `%USERPROFILE%\Videos\Flare` by default, with a folder for each game or app. The capture folder, desktop previews, and sound cues are configurable in the dashboard.
+Captures go to `%USERPROFILE%\Videos\Flare` by default. Under **Settings → General → Save new captures in**, choose **Game folders** (default) for a subfolder per game or app, or **Main folder** to keep all new screenshots, replays, and recordings together. Existing files stay where they are.
 
 ## Screenshots
 
@@ -42,7 +59,7 @@ OBS setup selects a hardware encoder based on your GPU. The video size presets a
 
 These are targets, including one audio track. Actual size varies with scene complexity and variable bitrate encoding.
 
-Choose a preset under **Settings → Replay Buffer & OBS Engine**. OBS stays open when you switch. **Save any replay you want to keep before switching**, since changing the preset or replay length clears an active buffer. During recording, Flare applies the latest selection after the recording ends.
+Choose a preset under **Settings → Video & replay**. OBS stays open when you switch. **Save any replay you want to keep before switching**, since changing the preset or replay length clears an active buffer. During recording, Flare applies the latest selection after the recording ends.
 
 For manual OBS configuration, see the [OBS setup reference](obs_blueprint/README.md).
 

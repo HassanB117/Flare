@@ -78,7 +78,7 @@ pub fn scan_captures(output_dir: &Path) -> Vec<CaptureEntry> {
                 }
             }
         } else if meta.is_file()
-            && let Some(item) = entry_from_path(path, "Desktop")
+            && let Some(item) = entry_from_path(path, "Main folder")
         {
             items.push(item);
         }

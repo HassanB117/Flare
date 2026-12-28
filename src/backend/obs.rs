@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::obs_audio;
+use crate::ui::sound;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use obws::Client;
@@ -72,7 +74,7 @@ impl ObsBackend {
     /// Builds the headless, profile-isolated OBS Studio launch arguments.
     /// Never modifies or overwrites the user's existing OBS profiles or scene collections.
     pub fn build_launch_args(&self) -> Vec<String> {
-        let mut args = vec![
+        vec![
             "--minimize-to-tray".to_string(),
             "--disable-updater".to_string(),
             "--disable-missing-files-check".to_string(),
@@ -80,11 +82,7 @@ impl ObsBackend {
             self.config.profile.clone(),
             "--collection".to_string(),
             self.config.collection.clone(),
-        ];
-        if self.config.auto_start_replay_buffer {
-            args.insert(1, "--startreplaybuffer".to_string());
-        }
-        args
+        ]
     }
 
     async fn set_status(&self, new_status: BackendStatus) {
@@ -193,6 +191,20 @@ impl ObsBackend {
             futures_util::pin_mut!(events);
             while let Some(event) = events.next().await {
                 match event {
+                    Event::CurrentSceneCollectionChanging { .. } | Event::InputCreated { .. } => {
+                        sound::allow_playback(false)
+                    }
+                    Event::InputMuteStateChanged { id, muted }
+                        if (id.name == obs_audio::DESKTOP && !muted)
+                            || (id.name == obs_audio::MIX && muted) =>
+                    {
+                        sound::allow_playback(false)
+                    }
+                    Event::InputSettingsChanged { id, .. } | Event::InputRemoved { id, .. }
+                        if id.name == obs_audio::MIX =>
+                    {
+                        sound::allow_playback(false)
+                    }
                     Event::ReplayBufferSaved { path } => {
                         info!(path = %path.display(), "OBS saved replay buffer clip");
                         let _ = events_tx.send(BackendEvent::ReplaySaved { path });
@@ -262,6 +274,7 @@ impl ObsBackend {
             }
 
             // Stream ended (OBS disconnected) — clear dead client immediately
+            sound::allow_playback(false);
             *client_lock.write().await = None;
             let mut guard = status_lock.write().await;
             if *guard != BackendStatus::Disconnected {
@@ -418,6 +431,7 @@ fn is_non_transient_ws_error(err: &obws::error::Error) -> bool {
 #[async_trait]
 impl CaptureBackend for ObsBackend {
     async fn start(&mut self) -> Result<(), BackendError> {
+        sound::prepare_capture();
         self.intentional_stop.store(false, Ordering::SeqCst);
         self.set_status(BackendStatus::Connecting).await;
 
@@ -496,6 +510,19 @@ impl CaptureBackend for ObsBackend {
 
         let client = Arc::new(client);
 
+        // Configure the mix before the very first replay frame.
+        if super::obs_setup::uses_flare_audio(&self.config) {
+            match obs_audio::configure(&client).await {
+                Ok(()) => {
+                    info!("OBS is excluding Flare notification audio");
+                    sound::allow_playback(true);
+                }
+                Err(err) => {
+                    warn!(error=%err,"Cannot verify OBS audio isolation. Suppressing Flare cues for this session")
+                }
+            }
+        }
+
         // Query initial replay buffer & recording states
         let replay_active = client.replay_buffer().status().await.unwrap_or(false);
         let recording_active = client
@@ -573,6 +600,9 @@ impl CaptureBackend for ObsBackend {
         }
 
         self.set_status(BackendStatus::Disconnected).await;
+        if !is_obs_running() {
+            sound::allow_playback(true);
+        }
         Ok(stopped_recording_path)
     }
 
@@ -908,7 +938,6 @@ mod tests {
             args,
             vec![
                 "--minimize-to-tray",
-                "--startreplaybuffer",
                 "--disable-updater",
                 "--disable-missing-files-check",
                 "--profile",

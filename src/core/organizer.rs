@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 
+use crate::config::Config;
 use crate::core::active_game::sanitize_game_name;
 
 const ERROR_NOT_SAME_DEVICE: i32 = 17;
@@ -37,79 +38,41 @@ impl Drop for ReservedCapturePath {
     }
 }
 
-/// Reserves a unique destination path `<output_dir>/<GameName>/<YYYY-MM-DD_HH-MM-SS>.<ext>`
-/// across both existing files on disk and in-flight asynchronous encodes.
+pub fn capture_directory(config: &Config, game_name: &str) -> PathBuf {
+    if config.organize_by_game {
+        config.output_dir.join(sanitize_game_name(game_name))
+    } else {
+        config.output_dir.clone()
+    }
+}
+
+/// Screenshots, replays and recordings share the same reservation set so
+/// concurrent saves cannot choose the same timestamped name.
 pub fn reserve_capture_path(
-    output_dir: &Path,
-    game_name: &str,
+    dir: &Path,
     timestamp: DateTime<Local>,
     extension: &str,
 ) -> ReservedCapturePath {
-    let safe_game = sanitize_game_name(game_name);
     let ext = extension.trim_start_matches('.');
     let stem = timestamp.format("%Y-%m-%d_%H-%M-%S");
-    let dir = output_dir.join(safe_game);
 
     let mut guard = reserved_set().lock().unwrap_or_else(|e| e.into_inner());
-    let first = dir.join(format!("{stem}.{ext}"));
-    if !first.exists() && !guard.contains(&first) {
-        guard.insert(first.clone());
-        return ReservedCapturePath { path: first };
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut suffix = 0;
+    while guard.contains(&path) || path.exists() {
+        suffix += 1;
+        path = dir.join(format!("{stem}_{suffix}.{ext}"));
     }
-
-    for suffix in 1u32..=999 {
-        let next = dir.join(format!("{stem}_{suffix}.{ext}"));
-        if !next.exists() && !guard.contains(&next) {
-            guard.insert(next.clone());
-            return ReservedCapturePath { path: next };
-        }
-    }
-
-    let fallback = dir.join(format!(
-        "{stem}_{}.{ext}",
-        timestamp.timestamp_subsec_millis()
-    ));
-    guard.insert(fallback.clone());
-    ReservedCapturePath { path: fallback }
+    guard.insert(path.clone());
+    ReservedCapturePath { path }
 }
 
-/// Builds the organized destination path: `<output_dir>/<GameName>/<YYYY-MM-DD_HH-MM-SS>.<ext>`.
-pub fn build_capture_path(
-    output_dir: &Path,
-    game_name: &str,
-    timestamp: DateTime<Local>,
-    extension: &str,
-) -> PathBuf {
-    let safe_game = sanitize_game_name(game_name);
-    let ext = extension.trim_start_matches('.');
-    let stem = timestamp.format("%Y-%m-%d_%H-%M-%S");
-    let dir = output_dir.join(safe_game);
-
-    let candidate = dir.join(format!("{stem}.{ext}"));
-    if !candidate.exists() {
-        return candidate;
-    }
-
-    for suffix in 1u32..=999 {
-        let next = dir.join(format!("{stem}_{suffix}.{ext}"));
-        if !next.exists() {
-            return next;
-        }
-    }
-
-    dir.join(format!(
-        "{stem}_{}.{ext}",
-        timestamp.timestamp_subsec_millis()
-    ))
-}
-
-/// Moves a saved capture file into `<output_dir>/<GameName>/<YYYY-MM-DD_HH-MM-SS>.<ext>`.
+/// Moves a staged video into the selected capture directory.
 /// Runs blocking filesystem I/O off the Tokio worker pool, retries with backoff when OBS or
 /// Windows Defender still holds a file lock, and only falls back to copy+remove across drives.
 pub async fn organize_capture_async(
     source_path: PathBuf,
     output_dir: PathBuf,
-    game_name: String,
     timestamp: DateTime<Local>,
 ) -> Result<PathBuf> {
     const BACKOFF_MS: [u64; 8] = [0, 150, 300, 500, 750, 1000, 1500, 2000];
@@ -120,11 +83,9 @@ pub async fn organize_capture_async(
         }
         let src = source_path.clone();
         let out = output_dir.clone();
-        let game = game_name.clone();
-        let res =
-            tokio::task::spawn_blocking(move || organize_capture(&src, &out, &game, timestamp))
-                .await
-                .context("organizer worker task panicked")?;
+        let res = tokio::task::spawn_blocking(move || organize_capture(&src, &out, timestamp))
+            .await
+            .context("organizer worker task panicked")?;
         match res {
             Ok(dest) => return Ok(dest),
             Err(err) => last_err = Some(err),
@@ -133,18 +94,17 @@ pub async fn organize_capture_async(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to organize capture")))
 }
 
-/// Synchronous move/rename helper into `<output_dir>/<GameName>/<YYYY-MM-DD_HH-MM-SS>.<ext>`.
-pub fn organize_capture(
+fn organize_capture(
     source_path: &Path,
     output_dir: &Path,
-    game_name: &str,
     timestamp: DateTime<Local>,
 ) -> Result<PathBuf> {
     let ext = source_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("mp4");
-    let dest = build_capture_path(output_dir, game_name, timestamp, ext);
+    let reserved = reserve_capture_path(output_dir, timestamp, ext);
+    let dest = reserved.path().to_path_buf();
 
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
@@ -195,14 +155,14 @@ mod tests {
     #[test]
     fn builds_expected_game_timestamp_path() {
         let ts = Local.with_ymd_and_hms(2026, 12, 23, 21, 5, 9).unwrap();
-        let path = build_capture_path(
-            Path::new(r"C:\Users\Test\Videos\Flare"),
-            "Hades II",
-            ts,
-            "mp4",
-        );
+        let config = Config {
+            output_dir: PathBuf::from(r"C:\Users\Test\Videos\Flare"),
+            ..Config::default()
+        };
+        let dir = capture_directory(&config, "Hades II");
+        let reserved = reserve_capture_path(&dir, ts, "mp4");
         assert_eq!(
-            path,
+            reserved.path(),
             PathBuf::from(r"C:\Users\Test\Videos\Flare\Hades II\2026-12-23_21-05-09.mp4")
         );
     }
@@ -211,9 +171,60 @@ mod tests {
     fn reserves_unique_paths_for_same_second_captures() {
         let ts = Local.with_ymd_and_hms(2026, 12, 23, 21, 5, 9).unwrap();
         let base = Path::new(r"C:\Users\Test\Videos\Flare_ReserveUnitTest");
-        let r1 = reserve_capture_path(base, "Hades II", ts, "avif");
-        let r2 = reserve_capture_path(base, "Hades II", ts, "avif");
+        let r1 = reserve_capture_path(base, ts, "avif");
+        let r2 = reserve_capture_path(base, ts, "avif");
         assert_ne!(r1.path(), r2.path());
         assert!(r2.path().to_string_lossy().ends_with("_1.avif"));
+    }
+
+    #[tokio::test]
+    async fn changing_layout_keeps_previous_captures_and_concurrent_videos() {
+        let root = PathBuf::from(format!("target/layout-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut cfg = Config {
+            output_dir: root.clone(),
+            ..Config::default()
+        };
+        let ts = Local.with_ymd_and_hms(2026, 12, 23, 21, 5, 9).unwrap();
+        let game_dir = capture_directory(&cfg, "Game: One");
+        assert_eq!(game_dir, root.join("Game_ One"));
+        fs::create_dir(&game_dir).unwrap();
+        let old = reserve_capture_path(&game_dir, ts, "avif");
+        fs::write(old.path(), b"old").unwrap();
+
+        cfg.organize_by_game = false;
+        let restored: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        let dir = capture_directory(&restored, "Game: One");
+        assert_eq!(dir, root);
+        let new = reserve_capture_path(&dir, ts, "avif");
+        assert_eq!(new.path(), root.join("2026-12-23_21-05-09.avif"));
+        fs::write(new.path(), b"new").unwrap();
+        let replay = root.join("replay.mp4");
+        let recording = root.join("recording.mp4");
+        fs::write(&replay, b"clip").unwrap();
+        fs::write(&recording, b"recording").unwrap();
+        let (a, b) = tokio::try_join!(
+            organize_capture_async(replay, dir, ts),
+            organize_capture_async(recording, capture_directory(&restored, "Another game"), ts),
+        )
+        .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(fs::read(&a).unwrap(), b"clip");
+        assert_eq!(fs::read(&b).unwrap(), b"recording");
+        assert_eq!(fs::read(old.path()).unwrap(), b"old");
+        let entries = crate::ui::dashboard::captures::scan_captures(&root);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.game_name == "Main folder")
+                .count(),
+            3
+        );
+        for path in [old.path(), new.path(), &a, &b] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(game_dir).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }
