@@ -2,12 +2,14 @@
 
 Flare is a Windows 11 tray app for taking HDR screenshots, saving instant replays, and recording games with OBS Studio. It files captures by game and shows a small preview when each save completes.
 
-**[Download Flare v1.0.0 for Windows](https://github.com/HassanB117/Flare/releases/tag/v1.0.0)** · [Report a bug](https://github.com/HassanB117/Flare/issues/new)
+**[Flare v1.0.0 for Windows](https://github.com/HassanB117/Flare/releases/tag/v1.0.0)** · [Report an issue](https://github.com/HassanB117/Flare/issues/new)
+
+The original v1.0.0 ZIP was withdrawn after Microsoft Defender detections. Leave flagged files in quarantine. The revised package has `-r2` in its filename and a new SHA-256 checksum.
 
 ## Getting started
 
 1. Install [OBS Studio](https://obsproject.com/download) for replays and recordings. Close OBS before the initial Flare setup so it can configure OBS WebSocket.
-2. Download `Flare-v1.0.0-windows-x64.zip` from the release, extract it, and run `flare.exe`. Flare appears in the Windows notification area.
+2. Extract `Flare-v1.0.0-windows-x64-r2.zip` and run `flare.exe`. Flare runs in the Windows notification area.
 3. Review the detected settings and select **Set up OBS** to create the dedicated `FlareCapture` profile and scene collection. Left-click the flame in the tray to open the dashboard. Right-click to take a screenshot, save a replay, start or stop recording, pause or resume the replay buffer, or switch the engine between standby and active.
 
 Flare targets 64-bit Windows 11. Native screenshots also work when OBS is offline. FFmpeg on `PATH` is optional and enables thumbnails and fast AVIF encoding when it includes libaom.
@@ -25,7 +27,7 @@ Flare shows temporary, click-through capture previews and status alerts on the a
 
 Under **Settings → Sound**, choose **Minimal** (default), **Mechanical** or **Digital**. Adjust the volume, preview each sound or mute individual cues for screenshots, replays, recording start, recording saved and errors. The sound packs are built into Flare.
 
-**Set up OBS** installs the audio plugin automatically so you can hear cues without recording them. Setup reuses a compatible installation or downloads the release ZIP and verifies its SHA-256 checksum. Windows may ask for administrator approval. If OBS is open during installation, restart it to load the plugin. [win-capture-audio 2.4.0](https://github.com/Ayrton09/win-capture-audio/releases/tag/2.4.0)
+**Set up OBS** installs the audio plugin automatically so you can hear cues without recording them. Setup reuses a compatible installation or verifies the downloaded ZIP and both plugin DLLs against pinned SHA-256 checksums. Setup runs with your existing permissions. If Windows restricts access to the shared OBS plugins folder, use the [official plugin installer](https://github.com/Ayrton09/win-capture-audio/releases/tag/2.4.0) and retry setup. Restart OBS if it was open during installation.
 
 Flare checks the local **FlareCapture** profile and collection before starting the replay buffer. It uses a single OBS mix that excludes Flare's process tree for both recording and replay. This process-based mix can include apps playing on other output devices. To avoid duplicate audio, leave the original **Desktop Audio** input muted while the filtered source is active. If Flare cannot verify isolation, it suspends notification sounds and previews for the session. **Settings → Sound** shows the current state. A microphone can still pick up sounds from speakers.
 
@@ -37,7 +39,7 @@ Flare checks the local **FlareCapture** profile and collection before starting t
 | Save the current replay | `Ctrl+Shift+F10` |
 | Start or stop recording | `Ctrl+Shift+F9` |
 
-Change shortcuts in the dashboard. When the **Xbox Game Bar override** is enabled, tap the controller's Share button for a screenshot or hold it for a replay. You can turn the override off in **Hotkeys**.
+Change shortcuts in the dashboard. Tap the controller's Share button for a screenshot or hold it for a replay. If Windows captures twice, you can opt into **Override Xbox Game Bar** in **Hotkeys**. Restart Game Bar if needed for the changes to take effect.
 
 Captures go to `%USERPROFILE%\Videos\Flare` by default. Under **Settings → General → Save new captures in**, choose **Game folders** (default) for a subfolder per game or app, or **Main folder** to keep all new screenshots, replays, and recordings together. Existing files stay where they are.
 

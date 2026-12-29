@@ -284,8 +284,8 @@ fn init_logging() {
     }
 }
 
-/// Prompts the user for 1-click isolated OBS setup when `FlareCapture` is missing or requested.
-fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
+/// Returns whether the capture engine can start after setup.
+fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) -> bool {
     let should_prompt = if interactive_force {
         true
     } else {
@@ -307,13 +307,13 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
             }
             Err(err) => {
                 warn!(error = %err, "Failed to inspect OBS setup status");
-                false
+                return false;
             }
         }
     };
 
     if !should_prompt {
-        return;
+        return true;
     }
 
     let plan = match build_setup_plan(cfg) {
@@ -323,13 +323,13 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
             if interactive_force {
                 dialog::show_error("Flare — Setup Error", &err.to_string());
             }
-            return;
+            return false;
         }
     };
 
     if !dialog::confirm_setup(&plan) {
         info!("User declined automatic OBS setup");
-        return;
+        return plan.audio_plugin_only;
     }
 
     // The dashboard may have changed preferences while the user reviewed the plan.
@@ -338,7 +338,7 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
             "Flare — Settings changed",
             "Reopen setup to review the latest settings before applying them.",
         );
-        return;
+        return false;
     }
     match apply_obs_setup(&plan, &mut cfg.backend.obs) {
         Ok(()) => {
@@ -350,20 +350,12 @@ fn run_one_click_obs_setup(cfg: &mut Config, interactive_force: bool) {
             if interactive_force || (plan.install_audio_plugin && plan.obs_currently_running) {
                 dialog::setup_complete(&plan);
             }
+            true
         }
         Err(err) => {
             error!(error = %err, "Failed to apply OBS setup");
-            let detail = format!("{err:#}");
-            let hint = if detail.to_ascii_lowercase().contains("access is denied")
-                || detail.contains("os error 5")
-            {
-                "\n\nTip: Windows Security -> Ransomware protection (Controlled Folder Access) \
-                 may be blocking Flare from writing to your Videos folder. Allow flare.exe in \
-                 Controlled Folder Access, or pick a captures folder outside Videos/Documents."
-            } else {
-                ""
-            };
-            dialog::show_error("Flare — Setup Failed", &format!("{detail}{hint}"));
+            dialog::show_error("Flare — Setup Failed", &format!("{err:#}"));
+            plan.audio_plugin_only
         }
     }
 }
@@ -404,7 +396,7 @@ fn run_tray_app() -> Result<()> {
     };
 
     let mut cfg = Config::load_or_create()?;
-    run_one_click_obs_setup(&mut cfg, false);
+    let setup_ready = run_one_click_obs_setup(&mut cfg, false);
 
     info!(
         output_dir = %cfg.output_dir.display(),
@@ -557,8 +549,9 @@ fn run_tray_app() -> Result<()> {
                         {
                             let tx = setup_action_tx.clone();
                             setup_worker = Some(std::thread::spawn(move || {
-                                if let Ok(mut fresh_cfg) = Config::load_or_create() {
-                                    run_one_click_obs_setup(&mut fresh_cfg, true);
+                                if let Ok(mut fresh_cfg) = Config::load_or_create()
+                                    && run_one_click_obs_setup(&mut fresh_cfg, true)
+                                {
                                     let _ = tx.send(FlareAction::ReloadConfig);
                                 }
                             }));
@@ -598,7 +591,7 @@ fn run_tray_app() -> Result<()> {
                     controller_action_tx,
                     xbox_share_status,
                 );
-                controller.run(action_rx).await;
+                controller.run(action_rx, setup_ready).await;
             });
         })
         .context("failed to spawn Flare async runtime thread")?;

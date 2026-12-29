@@ -233,7 +233,7 @@ impl Default for XboxShareConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            override_game_bar: true,
+            override_game_bar: false,
             long_press_ms: 500,
         }
     }

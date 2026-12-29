@@ -276,6 +276,15 @@ pub fn apply_obs_setup(plan: &SetupPlan, obs_cfg: &mut ObsConfig) -> Result<()> 
             "OBS Studio is currently running. Please close OBS first so Flare can safely enable obs-websocket."
         );
     }
+    // Respect protected-folder denials before downloading or changing OBS.
+    if !plan.audio_plugin_only {
+        fs::create_dir_all(&plan.staging_dir).with_context(|| {
+            format!(
+                "Could not create {}. Check folder permissions in Windows and review the captures folder in Settings → General before retrying setup.",
+                plan.staging_dir.display()
+            )
+        })?;
+    }
     if plan.install_audio_plugin {
         obs_audio_install::install(&plan.obs_exe)?;
     }
@@ -284,19 +293,6 @@ pub fn apply_obs_setup(plan: &SetupPlan, obs_cfg: &mut ObsConfig) -> Result<()> 
         sync_existing_websocket_credentials(obs_cfg);
         return Ok(());
     }
-
-    fs::create_dir_all(&plan.output_dir).with_context(|| {
-        format!(
-            "failed to create captures folder {}",
-            plan.output_dir.display()
-        )
-    })?;
-    fs::create_dir_all(&plan.staging_dir).with_context(|| {
-        format!(
-            "failed to create staging folder {}",
-            plan.staging_dir.display()
-        )
-    })?;
 
     // 1. Write isolated OBS profile (never touches other profiles)
     let profile_dir = plan
@@ -343,7 +339,7 @@ pub fn apply_obs_setup(plan: &SetupPlan, obs_cfg: &mut ObsConfig) -> Result<()> 
         .join("obs-websocket");
     let ws_cfg_path = ws_dir.join("config.json");
     let existing_ws = fs::read_to_string(&ws_cfg_path).ok();
-    let generated_pw = generate_ws_password();
+    let generated_pw = generate_ws_password()?;
     let (new_ws_json, synced_port, synced_password, changed) =
         merge_websocket_config(existing_ws.as_deref(), &generated_pw);
 
@@ -1209,15 +1205,18 @@ pub fn is_obs_running() -> bool {
     }
 }
 
-fn generate_ws_password() -> String {
+fn generate_ws_password() -> Result<String> {
     const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     let mut raw = [0u8; 24];
     unsafe {
-        let _ = BCryptGenRandom(None, &mut raw, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        BCryptGenRandom(None, &mut raw, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            .ok()
+            .context("Windows could not generate a secure WebSocket password")?;
     }
-    raw.iter()
+    Ok(raw
+        .iter()
         .map(|&b| CHARSET[(b as usize) % CHARSET.len()] as char)
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]

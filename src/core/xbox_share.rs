@@ -23,7 +23,9 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDP_CAPS, HIDP_STATUS_SUCCESS, HidP_GetCaps, HidP_GetUsages, HidP_Input, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND, LPARAM};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RID_INPUT, RIDEV_INPUTSINK, RIDI_PREPARSEDDATA, RIM_TYPEHID, RegisterRawInputDevices,
@@ -207,13 +209,14 @@ impl GameInputShareGuard {
     /// callback covering USB-C, Xbox Wireless Adapter, and Bluetooth controllers.
     pub fn start() -> Option<Self> {
         unsafe {
-            let hmodule = match LoadLibraryW(w!("GameInput.dll")) {
-                Ok(m) => m,
-                Err(err) => {
-                    debug!(error = %err, "GameInput.dll unavailable; relying on Raw Input HID");
-                    return None;
-                }
-            };
+            let hmodule =
+                match LoadLibraryExW(w!("GameInput.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        debug!(error = %err, "GameInput.dll unavailable; relying on Raw Input HID");
+                        return None;
+                    }
+                };
 
             let Some(proc_addr) =
                 GetProcAddress(hmodule, PCSTR(c"GameInputCreate".as_ptr().cast()))

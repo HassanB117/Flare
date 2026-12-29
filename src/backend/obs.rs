@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +17,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ENDSESSION_CLOSEAPP, EnumWindows, GetWindowThreadProcessId, PostMessageW, PostThreadMessageW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_QUIT,
+    EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
 };
 use windows::core::BOOL;
 
@@ -772,131 +770,28 @@ impl CaptureBackend for ObsBackend {
     }
 }
 
-/// Gracefully shuts down a Flare-launched OBS process so OBS removes its `.sentinel` file
-/// cleanly and never shows "OBS Studio Crash Detected" on the next launch.
+/// Request normal shutdown of our child. OBS owns the final decision if
+/// it still has an active output, a confirmation dialog, or pending writes.
 async fn graceful_shutdown_obs_child(child: &mut Child) {
-    let Some(pid) = child.id() else {
-        let _ = child.wait().await;
-        return;
-    };
-
-    info!(
-        pid,
-        "Gracefully shutting down OBS Studio instance launched by Flare"
-    );
-
-    // Stage 1: Post WM_CLOSE to OBS's top-level windows (works for both visible and hidden tray windows)
-    let mut thread_ids = post_wm_close_to_process(pid);
-
-    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
-        info!(pid, ?status, "OBS Studio exited cleanly via WM_CLOSE");
+    if !matches!(child.try_wait(), Ok(None)) {
         return;
     }
-
-    // Stage 2: If OBS has "Minimize to tray on close" enabled, WM_CLOSE only hides the window.
-    // Signal a graceful app-close session event (Qt handles WM_ENDSESSION cleanly) and WM_QUIT.
-    debug!(
-        pid,
-        "OBS still running after WM_CLOSE; requesting graceful Qt quit"
-    );
-    thread_ids.extend(send_end_session_to_process(pid));
-
-    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
-        info!(
-            pid,
-            ?status,
-            "OBS Studio exited cleanly via graceful session close"
-        );
-        return;
-    }
-
-    for tid in thread_ids {
-        unsafe {
-            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-    }
-
-    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-        info!(pid, ?status, "OBS Studio exited cleanly via WM_QUIT");
-        return;
-    }
-
-    // Stage 3: Last-resort fallback only if OBS is genuinely unresponsive after 8 seconds
-    warn!(
-        pid,
-        "OBS Studio did not exit gracefully in time; forcing termination"
-    );
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-}
-
-fn post_wm_close_to_process(pid: u32) -> HashSet<u32> {
-    let (hwnds, thread_ids) = collect_process_windows(pid);
-    for hwnd in hwnds {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-    }
-    thread_ids
-}
-
-fn send_end_session_to_process(pid: u32) -> HashSet<u32> {
-    let (hwnds, thread_ids) = collect_process_windows(pid);
-    for hwnd in hwnds {
-        unsafe {
-            let mut _res = 0usize;
-            let _ = SendMessageTimeoutW(
-                hwnd,
-                WM_QUERYENDSESSION,
-                WPARAM(0),
-                LPARAM(ENDSESSION_CLOSEAPP as isize),
-                SMTO_ABORTIFHUNG,
-                500,
-                Some(&mut _res),
-            );
-            let _ = SendMessageTimeoutW(
-                hwnd,
-                WM_ENDSESSION,
-                WPARAM(1),
-                LPARAM(ENDSESSION_CLOSEAPP as isize),
-                SMTO_ABORTIFHUNG,
-                1000,
-                Some(&mut _res),
-            );
-        }
-    }
-    thread_ids
-}
-
-struct EnumWindowsState {
-    target_pid: u32,
-    hwnds: Vec<HWND>,
-    thread_ids: HashSet<u32>,
-}
-
-fn collect_process_windows(pid: u32) -> (Vec<HWND>, HashSet<u32>) {
-    let mut state = EnumWindowsState {
-        target_pid: pid,
-        hwnds: Vec::new(),
-        thread_ids: HashSet::new(),
-    };
+    let Some(pid) = child.id() else { return };
     unsafe {
-        let _ = EnumWindows(
-            Some(enum_obs_windows_proc),
-            LPARAM((&mut state as *mut EnumWindowsState) as isize),
-        );
+        let _ = EnumWindows(Some(request_obs_close), LPARAM(pid as isize));
     }
-    (state.hwnds, state.thread_ids)
+    match tokio::time::timeout(Duration::from_secs(8), child.wait()).await {
+        Ok(Ok(status)) => info!(pid, ?status, "OBS exited"),
+        _ => warn!(pid, "OBS is still running after a normal close request"),
+    }
 }
 
-unsafe extern "system" fn enum_obs_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let state = unsafe { &mut *(lparam.0 as *mut EnumWindowsState) };
-    let mut window_pid = 0u32;
-    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut window_pid)) };
-    if window_pid == state.target_pid {
-        state.hwnds.push(hwnd);
-        if tid != 0 {
-            state.thread_ids.insert(tid);
+unsafe extern "system" fn request_obs_close(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == lparam.0 as u32 {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
     BOOL(1)

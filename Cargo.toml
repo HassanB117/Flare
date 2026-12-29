@@ -9,7 +9,6 @@ repository = "https://github.com/HassanB117/Flare"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-base64 = "0.22"
 avif-serialize = "0.8"
 bytemuck = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -23,6 +22,9 @@ rav1e = { version = "0.8", default-features = false, features = ["threading"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs"] }
 toml = "1"
@@ -31,6 +33,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = "0.28"
 windows = { version = "0.101", features = [
     "Foundation",
+    "Storage_Streams",
+    "Web_Http_Filters",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",

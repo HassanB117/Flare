@@ -238,31 +238,27 @@ impl CoreController {
 
     /// Runs the controller event loop until `FlareAction::Quit` is received.
     /// Uses zero background polling: sleeps silently in kernel/Tokio until an event or armed deadline fires.
-    pub async fn run(mut self, mut action_rx: mpsc::UnboundedReceiver<FlareAction>) {
+    pub async fn run(
+        mut self,
+        mut action_rx: mpsc::UnboundedReceiver<FlareAction>,
+        setup_ready: bool,
+    ) {
         let mut backend_events = self.backend.subscribe_events();
 
         (self.ui_tx)(UiCommand::UpdateReplayDuration(
             self.config.backend.obs.replay_buffer_seconds,
         ));
 
-        if self.config.xbox_share.enabled
-            && self.config.xbox_share.override_game_bar
-            && !gamebar::is_overridden()
-            && let Err(err) = gamebar::apply_override()
-        {
-            warn!(error = %err, "Failed to apply initial Xbox Game Bar override");
-        }
-
         if self.in_standby {
             info!("Starting Flare in On-Demand standby mode (0% capture engine overhead)");
             self.set_ui_status(BackendStatus::Standby);
+        } else if !setup_ready {
+            self.set_ui_status(BackendStatus::Disconnected);
         } else if let Err(err) = self.backend.start().await {
             warn!(error = %err, "Initial capture backend startup failed");
             self.notify(
                 "Flare — Capture Engine Offline",
-                &format!(
-                    "{err}. Right-click the Flare tray icon and select 'Setup / Reset OBS Profile...'."
-                ),
+                &format!("{err}. Open Settings → Video & replay to review OBS setup."),
                 CueKind::Error,
             );
         }
@@ -593,7 +589,7 @@ impl CoreController {
                         let active = gamebar::is_overridden();
                         self.push_dashboard_snapshot();
                         let msg = if active {
-                            "Xbox Game Bar capture suppressed. Share button now controls Flare."
+                            "Game Bar settings updated. Restart Game Bar if needed."
                         } else {
                             "Restored default Windows Xbox Game Bar capture settings."
                         };

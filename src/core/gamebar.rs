@@ -7,16 +7,12 @@
 use std::mem::size_of;
 
 use anyhow::Result;
-use tracing::{debug, info};
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, LPARAM, WPARAM};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
+use tracing::info;
+use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
@@ -25,8 +21,6 @@ use windows::core::PCWSTR;
 const KEY_GAMEDVR: &str = r"Software\Microsoft\Windows\CurrentVersion\GameDVR";
 const KEY_GAME_CONFIG: &str = r"System\GameConfigStore";
 const KEY_GAMEBAR: &str = r"Software\Microsoft\GameBar";
-
-const GAMEBAR_PROCS: &[&str] = &["gamebar.exe", "gamebarftserver.exe", "bcastdvr.exe"];
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -119,20 +113,14 @@ pub fn is_overridden() -> bool {
     app_capture == Some(0) && gamedvr == Some(0) && nexus == Some(0)
 }
 
-/// Applies the reversible `HKCU` Xbox Game Bar override and stops active Game Bar capture
-/// processes so the Xbox Share button routes exclusively to Flare immediately.
+/// Apply the override only on an explicit user request.
 pub fn apply_override() -> Result<()> {
     write_hkcu_dword(KEY_GAMEDVR, "AppCaptureEnabled", 0)?;
-    write_hkcu_dword(KEY_GAMEDVR, "HistoricalCaptureEnabled", 0)?;
     write_hkcu_dword(KEY_GAME_CONFIG, "GameDVR_Enabled", 0)?;
     write_hkcu_dword(KEY_GAMEBAR, "UseNexusForGameBarEnabled", 0)?;
 
     broadcast_setting_change();
-    let stopped = stop_running_gamebar_processes();
-    info!(
-        stopped_processes = stopped,
-        "Applied Xbox Game Bar override (Share button now routes exclusively to Flare)"
-    );
+    info!("Updated the per-user Game Bar settings");
     Ok(())
 }
 
@@ -161,45 +149,4 @@ fn broadcast_setting_change() {
             Some(&mut _result),
         );
     }
-}
-
-fn stop_running_gamebar_processes() -> usize {
-    let mut stopped = 0usize;
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return 0;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
-
-                if GAMEBAR_PROCS.iter().any(|&target| target == name)
-                    && let Ok(proc_handle) =
-                        OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID)
-                {
-                    if TerminateProcess(proc_handle, 0).is_ok() {
-                        debug!(process = %name, pid = entry.th32ProcessID, "Stopped Game Bar process");
-                        stopped += 1;
-                    }
-                    let _ = CloseHandle(proc_handle);
-                }
-
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    stopped
 }
