@@ -49,6 +49,8 @@ The shutter sound confirms that Flare captured a frame. The preview confirms the
 
 Flare captures native-resolution 10-bit HDR or SDR AVIF. New configurations start at quality 100 with 4:4:4 chroma and a file size limit of 8 MB. Flare lowers the encoding quality as needed to fit the cap while keeping the original resolution and HDR metadata. Adjust the limit and quality under **Settings → Screenshots**.
 
+**GPU color conversion (experimental)** is off by default. Enable it in **Settings → Screenshots** to convert the captured frame and generate its popup with Direct3D 11 before readback. This avoids holding both the full RGB frame and the converted planes in CPU memory. The GPU needs a temporary output buffer and the first use compiles a shader. If the GPU is already busy, CPU conversion may be faster. Flare tries CPU conversion on the same frame if the GPU path fails. Small rounding differences between the two paths are possible.
+
 ## Replays and recording
 
 With **Match display HDR mode** enabled, Flare uses 10-bit Rec. 2100 PQ for HDR and 8-bit Rec. 709 for SDR. Home shows the connected OBS profile's color mode alongside the encoder. When Windows HDR changes on the primary display, Flare restarts its own OBS instance after recording and pending replay saves finish. Unsaved replay history clears. A paused buffer stays paused. Flare leaves external OBS instances, streams and virtual cameras alone.
@@ -81,6 +83,8 @@ cargo test --locked
 ```
 
 The executable is written to `target\release\flare.exe`.
+
+To compare CPU and GPU conversion on a live Windows monitor, run `cargo test --release --locked live_color_conversion -- --ignored --nocapture`. It alternates capture paths, skips the first pair and reports median time through color conversion. It saves no screenshots and fails if GPU conversion falls back to the CPU.
 
 ### Optional in-process AVIF encoder
 

@@ -62,12 +62,20 @@ pub fn current_foreground_hwnd() -> isize {
 /// then closes WGC and releases staging memory. Only the device stays warm briefly.
 pub fn capture_native_frame(
     foreground_hwnd: isize,
-    capture_cursor: bool,
+    config: &ScreenshotConfig,
+    preview: bool,
 ) -> Result<PreparedNativeCapture> {
     let t0 = Instant::now();
     let monitor = query_target_monitor(foreground_hwnd);
 
-    let frame = match capture_monitor_frame(monitor.hmonitor, monitor.hdr_enabled, capture_cursor) {
+    let options = capture::Options {
+        cursor: config.capture_cursor,
+        gpu: config
+            .gpu_color_conversion
+            .then_some(config.chroma_subsampling),
+        preview,
+    };
+    let frame = match capture_monitor_frame(monitor.hmonitor, monitor.hdr_enabled, options) {
         Ok(frame) => frame,
         Err(hdr_err) if monitor.hdr_enabled => {
             warn!(
@@ -75,7 +83,7 @@ pub fn capture_native_frame(
                 error = %hdr_err,
                 "WGC HDR FP16 capture failed; retrying in SDR BGRA8 mode"
             );
-            capture_monitor_frame(monitor.hmonitor, false, capture_cursor).with_context(|| {
+            capture_monitor_frame(monitor.hmonitor, false, options).with_context(|| {
                 format!(
                     "WGC frame capture failed on monitor '{}' (hdr_err={hdr_err:#})",
                     monitor.device_name
@@ -145,6 +153,26 @@ pub fn finalize_backend_png(
     encode_and_save_avif(captured, avif_path, config)
 }
 
+enum Planes {
+    Hdr(color::YuvPlanar10),
+    Sdr(color::YuvPlanar8),
+}
+
+fn prepare_planes(frame: CapturedFrame, config: &ScreenshotConfig) -> Planes {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let sub = config.chroma_subsampling;
+    match frame.pixels {
+        CapturedPixels::HdrPlanes(yuv, _) => Planes::Hdr(yuv),
+        CapturedPixels::SdrPlanes(yuv, _) => Planes::Sdr(yuv),
+        CapturedPixels::Rgb16Float(rgb) => {
+            Planes::Hdr(convert_scrgb16f_to_bt2020_pq_10bit(&rgb, w, h, sub))
+        }
+        CapturedPixels::Bgr8Srgb(bgr) => {
+            Planes::Sdr(convert_bgr8_srgb_to_bt709_8bit(&bgr, w, h, sub))
+        }
+    }
+}
+
 /// Stage 2 (background worker): converts the captured frame and encodes a 10-bit HDR PQ or
 /// 8-bit SDR AVIF file to `target_path`.
 pub fn encode_and_save_avif(
@@ -156,29 +184,17 @@ pub fn encode_and_save_avif(
     let width = captured.frame.width;
     let height = captured.frame.height;
 
-    let (encoded, is_hdr, convert_ms) = match captured.frame.pixels {
-        CapturedPixels::Rgb16Float(rgb16f) => {
-            let yuv = convert_scrgb16f_to_bt2020_pq_10bit(
-                &rgb16f,
-                width as usize,
-                height as usize,
-                config.chroma_subsampling,
-            );
-            drop(rgb16f);
-            let convert_ms = t_encode.elapsed().as_millis();
-            (encode_hdr(&yuv, config)?, true, convert_ms)
-        }
-        CapturedPixels::Bgr8Srgb(bgr8) => {
-            let yuv = convert_bgr8_srgb_to_bt709_8bit(
-                &bgr8,
-                width as usize,
-                height as usize,
-                config.chroma_subsampling,
-            );
-            drop(bgr8);
-            let convert_ms = t_encode.elapsed().as_millis();
-            (encode_sdr(&yuv, config)?, false, convert_ms)
-        }
+    // GPU work is already included in capture_ms. The CPU path releases
+    // the packed frame before encoding, even when the codec retries.
+    let gpu_conversion = matches!(
+        &captured.frame.pixels,
+        CapturedPixels::HdrPlanes(..) | CapturedPixels::SdrPlanes(..)
+    );
+    let planes = prepare_planes(captured.frame, config);
+    let convert_ms = t_encode.elapsed().as_millis();
+    let (encoded, is_hdr) = match planes {
+        Planes::Hdr(yuv) => (encode_hdr(&yuv, config)?, true),
+        Planes::Sdr(yuv) => (encode_sdr(&yuv, config)?, false),
     };
 
     let avif_bytes = encoded.bytes;
@@ -221,6 +237,7 @@ pub fn encode_and_save_avif(
         encoder = encoded.encoder,
         attempts = encoded.attempts,
         limit_bytes = config.size_limit_bytes(),
+        gpu_conversion,
         capture_ms = captured.capture_ms,
         convert_ms,
         codec_ms = encode_ms - convert_ms,
@@ -244,7 +261,7 @@ pub fn capture_and_save_avif(
     target_path: &Path,
     config: &ScreenshotConfig,
 ) -> Result<NativeStillResult> {
-    let captured = capture_native_frame(foreground_hwnd, config.capture_cursor)?;
+    let captured = capture_native_frame(foreground_hwnd, config, false)?;
     encode_and_save_avif(captured, target_path, config)
 }
 
@@ -373,9 +390,13 @@ mod tests {
         let fg = current_foreground_hwnd();
         let mut times = Vec::new();
         for i in 0..11 {
-            let shot = capture_native_frame(fg, false).expect("WGC capture failed");
+            let shot = capture_native_frame(fg, &ScreenshotConfig::default(), false)
+                .expect("WGC capture failed");
             let pixels = shot.frame.width as usize * shot.frame.height as usize;
             let bytes = match shot.frame.pixels {
+                CapturedPixels::HdrPlanes(..) | CapturedPixels::SdrPlanes(..) => {
+                    panic!("CPU benchmark unexpectedly used GPU conversion")
+                }
                 CapturedPixels::Rgb16Float(data) => {
                     assert_eq!(data.len(), pixels * 3);
                     data.len() * 2
@@ -394,6 +415,42 @@ mod tests {
             times[0],
             (times[5] + times[6]) / 2
         );
+    }
+
+    #[test]
+    #[ignore = "compares live CPU and GPU capture through color conversion, without saving"]
+    fn live_color_conversion() {
+        let fg = current_foreground_hwnd();
+        let mut samples = [Vec::new(), Vec::new()];
+        // Alternate paths and discard the first pair (device and shader setup).
+        for round in 0..12 {
+            for gpu in [false, true] {
+                let config = ScreenshotConfig {
+                    gpu_color_conversion: gpu,
+                    ..Default::default()
+                };
+                let start = Instant::now();
+                let shot = capture_native_frame(fg, &config, false).expect("WGC capture failed");
+                let converted = matches!(
+                    &shot.frame.pixels,
+                    CapturedPixels::HdrPlanes(..) | CapturedPixels::SdrPlanes(..)
+                );
+                assert_eq!(converted, gpu, "GPU conversion fell back to CPU");
+                let planes = std::hint::black_box(prepare_planes(shot.frame, &config));
+                let elapsed = start.elapsed();
+                if round > 0 {
+                    samples[gpu as usize].push(elapsed);
+                }
+                drop(planes);
+            }
+        }
+        for (label, mut times) in ["CPU", "GPU"].into_iter().zip(samples) {
+            times.sort_unstable();
+            println!(
+                "{label} median time to encoder-ready planes: {:?}",
+                times[times.len() / 2]
+            );
+        }
     }
 
     #[test]
@@ -416,7 +473,7 @@ mod tests {
         let cfg = ScreenshotConfig::default();
         let t0 = Instant::now();
         let captured =
-            capture_native_frame(fg, cfg.capture_cursor).expect("live WGC monitor capture failed");
+            capture_native_frame(fg, &cfg, false).expect("live WGC monitor capture failed");
         let capture_ms = captured.capture_ms;
 
         let t_enc = Instant::now();

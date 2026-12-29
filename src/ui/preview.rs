@@ -20,27 +20,31 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use crate::backend::ffmpeg_path;
-use crate::backend::native_still::capture::{CapturedFrame, CapturedPixels};
+use crate::backend::native_still::capture::{
+    CapturedFrame, CapturedPixels, PREVIEW_SIZE, preview_size,
+};
 use crate::backend::native_still::color::f16_to_f32;
 use crate::ui::dashboard::captures::format_bytes;
 
 const WIDTH: i32 = 382;
 const HEIGHT: i32 = 96;
-pub(super) const THUMB_W: i32 = 320;
-pub(super) const THUMB_H: i32 = 180;
+pub(super) const THUMB_W: i32 = PREVIEW_SIZE[0] as i32;
+pub(super) const THUMB_H: i32 = PREVIEW_SIZE[1] as i32;
 const DISPLAY_MS: u32 = 3200;
 
-/// A fixed-size BGRA image for the popup. Sample the original capture on
-/// the save worker so showing a screenshot never requires decoding its AVIF.
+/// A fixed-size BGRA image sampled before AVIF encoding, on the GPU or CPU.
 pub struct Thumbnail(Vec<u8>);
 
 impl Thumbnail {
-    pub fn from_frame(frame: &CapturedFrame) -> Self {
+    pub fn take_from_frame(frame: &mut CapturedFrame) -> Option<Self> {
         let (w, h) = (frame.width as usize, frame.height as usize);
         let (tw, th) = (THUMB_W as usize, THUMB_H as usize);
-        let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
-        let width = ((w as f64 * scale).round() as usize).clamp(1, tw);
-        let height = ((h as f64 * scale).round() as usize).clamp(1, th);
+        if let CapturedPixels::HdrPlanes(_, bgra) | CapturedPixels::SdrPlanes(_, bgra) =
+            &mut frame.pixels
+        {
+            return (bgra.len() == tw * th * 4).then(|| Self(std::mem::take(bgra)));
+        }
+        let [width, height] = preview_size(frame.width, frame.height).map(|n| n as usize);
         let mut pixels = vec![0; tw * th * 4];
         // Use four evenly spaced samples per output pixel, independent of monitor size.
         for y in 0..height {
@@ -53,6 +57,9 @@ impl Thumbnail {
                 let dest = ((y + (th - height) / 2) * tw + x + (tw - width) / 2) * 4;
                 for channel in 0..3 {
                     pixels[dest + channel] = match &frame.pixels {
+                        CapturedPixels::HdrPlanes(..) | CapturedPixels::SdrPlanes(..) => {
+                            unreachable!()
+                        }
                         CapturedPixels::Bgr8Srgb(data) => {
                             let total: u32 = indices
                                 .iter()
@@ -74,7 +81,7 @@ impl Thumbnail {
                 pixels[dest + 3] = 255;
             }
         }
-        Self(pixels)
+        Some(Self(pixels))
     }
 }
 
@@ -546,18 +553,20 @@ mod tests {
     #[test]
     fn native_preview_preserves_channel_order_and_aspect_ratio() {
         let center = ((THUMB_H / 2 * THUMB_W + THUMB_W / 2) * 4) as usize;
-        let sdr = Thumbnail::from_frame(&CapturedFrame {
+        let sdr = Thumbnail::take_from_frame(&mut CapturedFrame {
             width: 1,
             height: 1,
             pixels: CapturedPixels::Bgr8Srgb(vec![10, 30, 50]),
-        });
+        })
+        .unwrap();
         assert_eq!(&sdr.0[center..center + 4], &[10, 30, 50, 255]);
         assert_eq!(&sdr.0[..3], &[0; 3]);
-        let hdr = Thumbnail::from_frame(&CapturedFrame {
+        let hdr = Thumbnail::take_from_frame(&mut CapturedFrame {
             width: 1,
             height: 1,
             pixels: CapturedPixels::Rgb16Float(vec![0x3c00, 0, 0]),
-        });
+        })
+        .unwrap();
         assert_eq!(&hdr.0[center..center + 2], &[0, 0]);
         assert!(hdr.0[center + 2] > 0);
     }
@@ -581,7 +590,7 @@ mod tests {
                 samples.extend_from_slice(&[base + r as u16, base + g as u16, base + b as u16]);
             }
         }
-        let capture = PreparedNativeCapture {
+        let mut capture = PreparedNativeCapture {
             monitor_name: "Synthetic HDR".into(),
             frame: CapturedFrame {
                 width,
@@ -593,7 +602,7 @@ mod tests {
         let out = Path::new("target/latency-hdr.avif");
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let start = Instant::now();
-        let preview = Thumbnail::from_frame(&capture.frame);
+        let preview = Thumbnail::take_from_frame(&mut capture.frame).unwrap();
         let saved = encode_and_save_avif(capture, out, &Default::default()).unwrap();
         let popup = Preview::new(
             CaptureKind::Screenshot {

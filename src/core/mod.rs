@@ -973,7 +973,8 @@ impl CoreController {
 
         if self.config.screenshots.native_hdr_avif {
             let fg_hwnd = current_foreground_hwnd();
-            let capture_cursor = self.config.screenshots.capture_cursor;
+            let screenshots = self.config.screenshots.clone();
+            let show_preview = self.config.notifications.toast;
             let reserved = reserve_capture_path(&out_dir, ts, "avif");
             info!(
                 game = %game,
@@ -981,17 +982,21 @@ impl CoreController {
                 "Capturing native HDR/SDR AVIF screenshot"
             );
 
-            let capture_res =
-                tokio::task::spawn_blocking(move || capture_native_frame(fg_hwnd, capture_cursor))
-                    .await;
+            let capture_res = tokio::task::spawn_blocking(move || {
+                capture_native_frame(fg_hwnd, &screenshots, show_preview)
+            })
+            .await;
 
             match capture_res {
-                Ok(Ok(captured)) => {
+                Ok(Ok(mut captured)) => {
                     let acquired = Instant::now();
-                    let show_preview = self.config.notifications.toast;
                     self.queue_screenshot(slot, game, move |config| {
                         let dequeued = Instant::now();
-                        let preview = show_preview.then(|| Thumbnail::from_frame(&captured.frame));
+                        let preview = if show_preview {
+                            Thumbnail::take_from_frame(&mut captured.frame)
+                        } else {
+                            None
+                        };
                         let preview_ms = dequeued.elapsed().as_millis();
                         let saved = encode_and_save_avif(captured, reserved.path(), config)?;
                         tracing::debug!(

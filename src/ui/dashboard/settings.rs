@@ -494,6 +494,15 @@ impl FlareDashboardApp {
 
         if setting_toggle_row(
             ui,
+            "GPU color conversion (experimental)",
+            "Convert native screenshots with Direct3D 11. Falls back to CPU conversion if unavailable.",
+            &mut self.state.config.screenshots.gpu_color_conversion,
+        ) {
+            config_changed = true;
+        }
+
+        if setting_toggle_row(
+            ui,
             "Fast AVIF encoding",
             "Use libaom when available. Keeps full color detail at 4:4:4.",
             &mut self.state.config.screenshots.prefer_libaom,

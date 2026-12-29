@@ -135,6 +135,8 @@ pub enum ChromaSubsampling {
 pub struct ScreenshotConfig {
     /// Use native Windows Graphics Capture -> 10-bit HDR / SDR AVIF encoder (0% idle overhead).
     pub native_hdr_avif: bool,
+    /// Opt in to D3D11 color conversion before CPU readback.
+    pub gpu_color_conversion: bool,
     /// Prefer libaom, built in when enabled at compile time or through FFmpeg on PATH.
     pub prefer_libaom: bool,
     /// Highest AVIF quality to try before adapting to the size limit.
@@ -283,6 +285,7 @@ impl Default for ScreenshotConfig {
     fn default() -> Self {
         Self {
             native_hdr_avif: true,
+            gpu_color_conversion: false,
             prefer_libaom: true,
             quality: 100,
             max_size_mb: 8,
@@ -399,6 +402,7 @@ mod tests {
         assert_eq!(parsed.backend.obs.profile, "FlareCapture");
         assert_eq!(parsed.backend.obs.collection, "FlareCapture");
         assert!(parsed.screenshots.native_hdr_avif);
+        assert!(!parsed.screenshots.gpu_color_conversion);
         assert_eq!(
             parsed.screenshots.chroma_subsampling,
             ChromaSubsampling::Cs444
@@ -428,6 +432,7 @@ capture_cursor = true
         );
         assert!(parsed.screenshots.capture_cursor);
         assert!(parsed.screenshots.native_hdr_avif);
+        assert!(!parsed.screenshots.gpu_color_conversion);
     }
 
     #[test]

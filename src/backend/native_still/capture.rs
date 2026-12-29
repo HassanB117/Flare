@@ -4,6 +4,10 @@
 //! `B8G8R8A8_UNORM` (SDR) monitor frame via `Direct3D11CaptureFramePool::CreateFreeThreaded`,
 //! drops unused alpha during readback and immediately closes the capture session.
 
+mod gpu;
+
+use super::color::{YuvPlanar8, YuvPlanar10};
+use crate::config::ChromaSubsampling;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -13,7 +17,7 @@ use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -34,7 +38,28 @@ use windows::core::Interface;
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(2500);
 
+pub const PREVIEW_SIZE: [u32; 2] = [320, 180];
+
+pub fn preview_size(w: u32, h: u32) -> [u32; 2] {
+    let [tw, th] = PREVIEW_SIZE;
+    let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
+    [
+        ((w as f64 * scale).round() as u32).clamp(1, tw),
+        ((h as f64 * scale).round() as u32).clamp(1, th),
+    ]
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Options {
+    pub cursor: bool,
+    pub gpu: Option<ChromaSubsampling>,
+    pub preview: bool,
+}
+
 pub enum CapturedPixels {
+    // GPU conversion returns encoder-ready planes and an optional BGRA popup.
+    HdrPlanes(YuvPlanar10, Vec<u8>),
+    SdrPlanes(YuvPlanar8, Vec<u8>),
     /// Tightly packed IEEE 754 binary16 RGB (`3 * u16` per pixel) in DWM scRGB linear space.
     Rgb16Float(Vec<u16>),
     /// Tightly packed 8-bit sRGB BGR (`3 * u8` per pixel).
@@ -73,7 +98,7 @@ const DEVICE_IDLE: Duration = Duration::from_secs(10);
 struct Request {
     monitor: isize,
     hdr: bool,
-    capture_cursor: bool,
+    options: Options,
     reply: mpsc::SyncSender<Result<CapturedFrame>>,
 }
 
@@ -85,7 +110,7 @@ struct Device {
 
 impl Device {
     fn new() -> Result<Self> {
-        let (d3d, context) = create_d3d11_device()?;
+        let (d3d, context) = create_d3d11_device(D3D_DRIVER_TYPE_HARDWARE)?;
         let winrt = create_winrt_d3d_device(&d3d)?;
         Ok(Self {
             d3d,
@@ -97,17 +122,17 @@ impl Device {
 
 /// Keep WinRT objects on one MTA thread. A zero-capacity channel means a
 /// successful send has a receiver even when racing the idle timeout.
-pub fn capture_monitor_frame(
+pub(super) fn capture_monitor_frame(
     hmonitor: HMONITOR,
     hdr: bool,
-    capture_cursor: bool,
+    options: Options,
 ) -> Result<CapturedFrame> {
     static WORKER: Mutex<Option<mpsc::SyncSender<Request>>> = Mutex::new(None);
     let (reply, result) = mpsc::sync_channel(1);
     let mut request = Request {
         monitor: hmonitor.0 as isize,
         hdr,
-        capture_cursor,
+        options,
         reply,
     };
     let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,13 +173,7 @@ fn capture_loop(mut request: Request, receiver: mpsc::Receiver<Request>) {
             },
         };
         let monitor = HMONITOR(request.monitor as *mut core::ffi::c_void);
-        let result = capture_once(
-            &device,
-            monitor,
-            request.hdr,
-            request.capture_cursor,
-            started,
-        );
+        let result = capture_once(&device, monitor, request.hdr, request.options, started);
         tracing::debug!(
             warm,
             elapsed_ms = started.elapsed().as_millis(),
@@ -180,7 +199,7 @@ fn capture_once(
     device: &Device,
     hmonitor: HMONITOR,
     hdr: bool,
-    capture_cursor: bool,
+    options: Options,
     started: Instant,
 ) -> Result<CapturedFrame> {
     let item = create_capture_item_for_monitor(hmonitor)?;
@@ -212,7 +231,7 @@ fn capture_once(
 
     // Best-effort Windows 11 capture session polish (ignored on older Windows builds)
     let _ = session.SetIsBorderRequired(false);
-    let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
+    let _ = session.SetIsCursorCaptureEnabled(options.cursor);
 
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     let handler = TypedEventHandler::<Direct3D11CaptureFramePool, windows::core::IInspectable>::new(
@@ -239,7 +258,7 @@ fn capture_once(
             .context("failed to dequeue captured frame from WGC pool")?;
 
         let received = Instant::now();
-        let capture_result = read_frame_to_cpu(&device.d3d, &device.context, &frame, hdr);
+        let capture_result = read_frame_to_cpu(&device.d3d, &device.context, &frame, hdr, options);
         if let Ok(closable) = frame.cast::<IClosable>() {
             let _ = closable.Close();
         }
@@ -267,7 +286,7 @@ fn capture_once(
     Ok(pixels)
 }
 
-fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+fn create_d3d11_device(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
     let mut device = None;
     let mut context = None;
@@ -275,7 +294,7 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     unsafe {
         D3D11CreateDevice(
             None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            driver,
             windows::Win32::Foundation::HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&feature_levels),
@@ -323,6 +342,7 @@ fn read_frame_to_cpu(
     context: &ID3D11DeviceContext,
     frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
     hdr: bool,
+    options: Options,
 ) -> Result<CapturedFrame> {
     let surface = frame
         .Surface()
@@ -358,6 +378,28 @@ fn read_frame_to_cpu(
         .unwrap_or(desc.Height);
     if width == 0 || height == 0 {
         bail!("WGC frame had zero dimensions ({width}x{height})");
+    }
+
+    if let Some(sub) = options.gpu {
+        let layout = gpu::Layout::new(width, height, hdr, sub, options.preview);
+        let started = Instant::now();
+        match gpu::convert(device, context, &src_tex, &layout) {
+            Ok(pixels) => {
+                tracing::debug!(
+                    gpu_ms = started.elapsed().as_millis(),
+                    readback_bytes = layout.bytes(),
+                    "GPU screenshot conversion"
+                );
+                return Ok(CapturedFrame {
+                    width,
+                    height,
+                    pixels,
+                });
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "GPU conversion failed, using CPU for this frame")
+            }
+        }
     }
 
     let mut staging_desc = desc;
@@ -417,10 +459,7 @@ fn read_frame_to_cpu(
 
     drop(_unmap);
     tracing::debug!(
-        frame_bytes = match &pixels {
-            CapturedPixels::Rgb16Float(data) => std::mem::size_of_val(data.as_slice()),
-            CapturedPixels::Bgr8Srgb(data) => data.len(),
-        },
+        frame_bytes = width as usize * height as usize * if hdr { 6 } else { 3 },
         "Packed WGC frame"
     );
 
