@@ -12,7 +12,7 @@ The original v1.0.0 ZIP was withdrawn after Microsoft Defender detections. Leave
 2. Extract `Flare-v1.0.0-windows-x64-r2.zip` and run `flare.exe`. Flare runs in the Windows notification area.
 3. Review the detected settings and select **Set up OBS** to create the dedicated `FlareCapture` profile and scene collection. Left-click the flame in the tray to open the dashboard. Right-click to take a screenshot, save a replay, start or stop recording, pause or resume the replay buffer, or switch the engine between standby and active.
 
-Flare targets 64-bit Windows 11. Native screenshots also work when OBS is offline. FFmpeg on `PATH` is optional and enables thumbnails and fast AVIF encoding when it includes libaom.
+Flare targets 64-bit Windows 11. Native screenshots also work when OBS is offline. FFmpeg on `PATH` enables video thumbnails and, when it includes libaom, fast AVIF encoding. Builds with the optional `native-aom` feature can use libaom directly without FFmpeg.
 
 ## Dashboard
 
@@ -81,6 +81,19 @@ cargo test --locked
 ```
 
 The executable is written to `target\release\flare.exe`.
+
+### Optional in-process AVIF encoder
+
+Install CMake and NASM and put both on `PATH` alongside the Windows build tools. For an x64 MSVC build, run
+
+```powershell
+cargo test --locked --features native-aom
+cargo build --release --locked --features native-aom
+```
+
+Leave **Fast AVIF encoding** on to use the bundled libaom encoder. It reads Flare's YUV planes directly, including during size-limit retries. The log identifies this path as `libaom-native` or `libaom-native-allintra`. If the codec fails, Flare tries FFmpeg when installed and then rav1e. Turning the setting off selects rav1e directly. The same file-size limit applies to every encoder.
+
+When distributing a build with libaom, include the [license](licenses/libaom-LICENSE.txt) and [patent notice](licenses/libaom-PATENTS.txt).
 
 ## Feedback
 

@@ -322,6 +322,54 @@ mod tests {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
 
+    #[cfg(feature = "native-aom")]
+    #[test]
+    fn native_aom_handles_odd_dimensions_and_both_color_modes() {
+        let (width, height) = (65, 49);
+        for chroma_subsampling in [ChromaSubsampling::Cs444, ChromaSubsampling::Cs420] {
+            let sub = chroma_subsampling == ChromaSubsampling::Cs420;
+            for quality in [100, 78] {
+                let cfg = ScreenshotConfig {
+                    quality,
+                    chroma_subsampling,
+                    prefer_libaom: true,
+                    ..Default::default()
+                };
+                let hdr = convert_scrgb16f_to_bt2020_pq_10bit(
+                    &[0x3800, 0x3c00, 0x4a00].repeat(width * height),
+                    width,
+                    height,
+                    chroma_subsampling,
+                );
+                let sdr = convert_bgr8_srgb_to_bt709_8bit(
+                    &[15, 95, 201].repeat(width * height),
+                    width,
+                    height,
+                    chroma_subsampling,
+                );
+                for (encoded, high_depth) in [
+                    (encode_hdr(&hdr, &cfg).unwrap(), true),
+                    (encode_sdr(&sdr, &cfg).unwrap(), false),
+                ] {
+                    assert_eq!(
+                        encoded.encoder,
+                        if quality == 100 {
+                            "libaom-native-allintra"
+                        } else {
+                            "libaom-native"
+                        }
+                    );
+                    assert_eq!(
+                        parse_av1c_box(&encoded.bytes),
+                        (u8::from(!sub), high_depth, sub, sub)
+                    );
+                    assert!(encoded.quality <= quality);
+                    assert!(encoded.bytes.len() < cfg.size_limit_bytes());
+                }
+            }
+        }
+    }
+
     #[test]
     fn disabled_fast_path_uses_builtin_encoder() {
         let cfg = ScreenshotConfig {

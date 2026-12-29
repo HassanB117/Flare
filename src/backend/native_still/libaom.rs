@@ -1,5 +1,7 @@
-//! Optional local FFmpeg/libaom still encoding. Only uncompressed YUV and AV1
-//! packets cross the pipes. Flare owns the AVIF metadata and final byte check.
+//! Both libaom backends use the same quality search, AVIF metadata and size checks.
+
+#[cfg(feature = "native-aom")]
+mod native;
 
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -15,6 +17,31 @@ use super::encode::EncodedScreenshot;
 use crate::backend::ffmpeg_path;
 use crate::config::{ChromaSubsampling, ScreenshotConfig};
 
+#[derive(Clone, Copy)]
+enum Engine<'a> {
+    #[cfg(feature = "native-aom")]
+    Native,
+    Ffmpeg(&'a Path),
+}
+
+impl Engine<'_> {
+    fn name(self) -> &'static str {
+        match self {
+            #[cfg(feature = "native-aom")]
+            Self::Native => "libaom-native",
+            Self::Ffmpeg(_) => "libaom",
+        }
+    }
+}
+
+fn speed(cfg: &ScreenshotConfig, crf: u8) -> u8 {
+    if crf == 0 {
+        8
+    } else {
+        cfg.speed.clamp(1, 7) + 1
+    }
+}
+
 struct Frame<'a, T> {
     width: usize,
     height: usize,
@@ -22,7 +49,37 @@ struct Frame<'a, T> {
 }
 
 impl<T: Pod> Frame<'_, T> {
-    fn packet(
+    fn tile_log2(&self) -> u32 {
+        match (self.width, self.height) {
+            (2048.., 1024..) => 2,
+            (1024.., 512..) => 1,
+            _ => 0,
+        }
+    }
+
+    fn with_packet<R>(
+        &self,
+        engine: Engine<'_>,
+        cfg: &ScreenshotConfig,
+        crf: u8,
+        all_intra: bool,
+        read: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
+        let checked = |bytes: &[u8]| {
+            ensure!(
+                payload(bytes).first() == Some(&0x0a),
+                "missing AV1 sequence header"
+            );
+            read(bytes)
+        };
+        match engine {
+            #[cfg(feature = "native-aom")]
+            Engine::Native => native::with_packet(self, cfg, crf, all_intra, checked),
+            Engine::Ffmpeg(exe) => checked(&self.ffmpeg_packet(exe, cfg, crf, all_intra)?),
+        }
+    }
+
+    fn ffmpeg_packet(
         &self,
         exe: &Path,
         cfg: &ScreenshotConfig,
@@ -41,17 +98,8 @@ impl<T: Pod> Frame<'_, T> {
         } else {
             ("bt709", "iec61966-2-1", "bt709")
         };
-        let tiles = match (self.width, self.height) {
-            (2048.., 1024..) => "4x4",
-            (1024.., 512..) => "2x2",
-            _ => "1x1",
-        };
-        // CRF 0 is lossless in the supplied planes, even at the fastest preset.
-        let speed = if crf == 0 {
-            8
-        } else {
-            cfg.speed.clamp(1, 7) + 1
-        };
+        let tiles = ["1x1", "2x2", "4x4"][self.tile_log2() as usize];
+        let speed = speed(cfg, crf);
         // Below-normal priority can starve the encoder in CPU-bound games. Limit
         // parallelism on the fast path instead so the game has CPU time too.
         let threads = super::screenshot_workers();
@@ -120,16 +168,12 @@ impl<T: Pod> Frame<'_, T> {
             String::from_utf8_lossy(&output.stderr)
         );
         write?;
-        ensure!(
-            payload(&output.stdout).first() == Some(&0x0a),
-            "missing AV1 sequence header"
-        );
         Ok(output.stdout)
     }
 
     /// A montage of unscaled tiles estimates the rate of a detailed full frame.
     /// The estimate only chooses a starting point. Never save the montage.
-    fn estimate(&self, exe: &Path, cfg: &ScreenshotConfig, mut low: u8) -> Result<u8> {
+    fn estimate(&self, engine: Engine<'_>, cfg: &ScreenshotConfig, mut low: u8) -> Result<u8> {
         const TILE: usize = 128;
         const COLS: usize = 4;
         const ROWS: usize = 3;
@@ -167,7 +211,9 @@ impl<T: Pod> Frame<'_, T> {
             / (self.width * self.height) as u64) as usize;
         while low < high {
             let mid = (low + high) / 2;
-            if payload(&preview.packet(exe, cfg, mid, false)?).len() < budget {
+            if preview.with_packet(engine, cfg, mid, false, |packet| Ok(payload(packet).len()))?
+                < budget
+            {
                 high = mid;
             } else {
                 low = mid + 1;
@@ -184,6 +230,7 @@ fn payload(packet: &[u8]) -> &[u8] {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Settings {
+    encoder: &'static str,
     width: usize,
     height: usize,
     hdr: bool,
@@ -237,24 +284,41 @@ pub(super) fn try_encode<T: Pod>(
     if !cfg.prefer_libaom {
         return None;
     }
-    let exe = ffmpeg_path()?;
     let frame = Frame {
         width,
         height,
         planes,
     };
+    #[cfg(feature = "native-aom")]
+    if let Some(result) = encode_with(Engine::Native, &frame, cfg, &wrap) {
+        return Some(result);
+    }
+    encode_with(Engine::Ffmpeg(&ffmpeg_path()?), &frame, cfg, &wrap)
+}
+
+// Only codec failures fall through to another engine. A file-size error is final.
+fn encode_with<T: Pod>(
+    engine: Engine<'_>,
+    frame: &Frame<'_, T>,
+    cfg: &ScreenshotConfig,
+    wrap: &impl Fn(&[u8]) -> Result<Vec<u8>>,
+) -> Option<Result<EncodedScreenshot>> {
     let first = quality_to_crf(cfg.quality);
     let limit = cfg.size_limit_bytes();
     // All-intra trades compression efficiency for speed, with identical decoded
     // planes at CRF 0. Retry the denser lossless mode before lowering quality
     // if the file is too large, or if FFmpeg lacks all-intra support.
     if first == 0
-        && let Ok(Some(bytes)) = frame
-            .packet(&exe, cfg, 0, true)
-            .and_then(|packet| candidate(&packet, limit, &wrap))
+        && let Ok(Some(bytes)) = frame.with_packet(engine, cfg, 0, true, |packet| {
+            candidate(packet, limit, wrap)
+        })
     {
         return Some(Ok(EncodedScreenshot {
-            encoder: "libaom-allintra",
+            encoder: match engine {
+                #[cfg(feature = "native-aom")]
+                Engine::Native => "libaom-native-allintra",
+                Engine::Ffmpeg(_) => "libaom-allintra",
+            },
             bytes,
             quality: 100,
             attempts: 1,
@@ -262,8 +326,9 @@ pub(super) fn try_encode<T: Pod>(
     }
     static LAST: Mutex<Option<Hint>> = Mutex::new(None);
     let settings = Settings {
-        width,
-        height,
+        encoder: engine.name(),
+        width: frame.width,
+        height: frame.height,
         hdr: size_of::<T>() == 2,
         chroma: cfg.chroma_subsampling,
         speed: cfg.speed,
@@ -274,11 +339,12 @@ pub(super) fn try_encode<T: Pod>(
     let search = search_crf(
         first,
         |crf| {
-            let packet = frame.packet(&exe, cfg, crf, false)?;
-            if crf == first {
-                first_bytes.set(packet.len());
-            }
-            candidate(&packet, limit, &wrap)
+            frame.with_packet(engine, cfg, crf, false, |packet| {
+                if crf == first {
+                    first_bytes.set(packet.len());
+                }
+                candidate(packet, limit, wrap)
+            })
         },
         |low| {
             let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -286,7 +352,7 @@ pub(super) fn try_encode<T: Pod>(
                 tracing::debug!(crf = hint.crf, "Reused AVIF size estimate");
                 Ok(hint.crf)
             } else {
-                frame.estimate(&exe, cfg, low)
+                frame.estimate(engine, cfg, low)
             }
         },
     );
@@ -299,6 +365,7 @@ pub(super) fn try_encode<T: Pod>(
                     crf: quality_to_crf(encoded.quality),
                 });
             }
+            encoded.encoder = engine.name();
             encoded.attempts += u8::from(first == 0);
             Some(Ok(encoded))
         }
@@ -307,7 +374,7 @@ pub(super) fn try_encode<T: Pod>(
             cfg.max_size_mb
         ))),
         Err(err) => {
-            warn!(error = %err, "FFmpeg unavailable, retrying with rav1e");
+            warn!(error = %err, encoder = engine.name(), "AVIF codec failed, trying fallback");
             None
         }
     }
@@ -383,6 +450,7 @@ mod tests {
     #[test]
     fn hints_require_similar_size_and_matching_settings() {
         let settings = Settings {
+            encoder: "libaom",
             width: 3840,
             height: 2160,
             hdr: true,

@@ -65,6 +65,7 @@ windows = { version = "0.101", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+libaom-sys = { version = "0.18.1", default-features = false, features = ["av1_encoder"], optional = true }
 
 [build-dependencies]
 find-msvc-tools = "0.1.18"
@@ -75,3 +76,6 @@ lto = "thin"
 codegen-units = 1
 strip = true
 opt-level = 3
+
+[features]
+native-aom = ["dep:libaom-sys"]

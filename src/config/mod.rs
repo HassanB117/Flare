@@ -135,7 +135,7 @@ pub enum ChromaSubsampling {
 pub struct ScreenshotConfig {
     /// Use native Windows Graphics Capture -> 10-bit HDR / SDR AVIF encoder (0% idle overhead).
     pub native_hdr_avif: bool,
-    /// Use FFmpeg's libaom still encoder when installed on PATH.
+    /// Prefer libaom, built in when enabled at compile time or through FFmpeg on PATH.
     pub prefer_libaom: bool,
     /// Highest AVIF quality to try before adapting to the size limit.
     pub quality: u8,

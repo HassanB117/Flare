@@ -495,7 +495,7 @@ impl FlareDashboardApp {
         if setting_toggle_row(
             ui,
             "Fast AVIF encoding",
-            "Use FFmpeg’s libaom CPU encoder when available. Keeps full color detail at 4:4:4.",
+            "Use libaom when available. Keeps full color detail at 4:4:4.",
             &mut self.state.config.screenshots.prefer_libaom,
         ) {
             config_changed = true;
