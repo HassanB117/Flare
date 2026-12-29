@@ -35,6 +35,7 @@ use windows::Win32::Graphics::Gdi::{
 #[derive(Debug, Clone)]
 pub struct TargetMonitor {
     pub hmonitor: HMONITOR,
+    pub color_state_known: bool,
     pub device_name: String,
     pub hdr_enabled: bool,
     pub bits_per_channel: u32,
@@ -94,15 +95,16 @@ pub fn query_target_monitor(foreground_hwnd: isize) -> TargetMonitor {
         let hmonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
         let device_name = get_monitor_device_name(hmonitor).unwrap_or_default();
 
-        let (hdr_enabled, bits_per_channel, raw_color_flags) =
-            query_monitor_hdr_state(&device_name).unwrap_or_else(|err| {
-                warn!(
-                    monitor = %device_name,
-                    error = %err,
-                    "DisplayConfig HDR query failed; defaulting to SDR capture"
-                );
-                (false, 8, 0)
-            });
+        let state = query_monitor_hdr_state(&device_name);
+        let color_state_known = state.is_ok() && !device_name.is_empty();
+        let (hdr_enabled, bits_per_channel, raw_color_flags) = state.unwrap_or_else(|err| {
+            warn!(
+                monitor = %device_name,
+                error = %err,
+                "DisplayConfig HDR query failed; defaulting to SDR capture"
+            );
+            (false, 8, 0)
+        });
 
         debug!(
             monitor = %device_name,
@@ -114,6 +116,7 @@ pub fn query_target_monitor(foreground_hwnd: isize) -> TargetMonitor {
 
         TargetMonitor {
             hmonitor,
+            color_state_known,
             device_name,
             hdr_enabled,
             bits_per_channel,
@@ -296,5 +299,7 @@ unsafe fn query_monitor_hdr_state(target_gdi_name: &str) -> Result<(bool, u32, u
         }
     }
 
-    Ok((false, 8, 0))
+    Err(format!(
+        "No display color information for {target_gdi_name}"
+    ))
 }

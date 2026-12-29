@@ -416,10 +416,14 @@ impl FlareDashboardApp {
             ("Display", screen.trim_start_matches("Display: ")),
             (
                 "Screenshots",
-                if cfg.screenshots.native_hdr_avif {
-                    "10-bit AVIF"
-                } else {
-                    "OBS"
+                match (
+                    cfg.screenshots.true_lossless,
+                    cfg.screenshots.native_hdr_avif,
+                ) {
+                    (true, true) => "PNG / EXR",
+                    (true, false) => "OBS PNG",
+                    (false, true) => "AVIF",
+                    (false, false) => "OBS",
                 },
             ),
             ("Engine mode", mode),

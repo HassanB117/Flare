@@ -1,10 +1,10 @@
-//! Phase 2: Native True-HDR Screenshots (10-bit HDR AVIF + SDR AVIF).
+//! Native screenshots with lossless RGB or size-limited AVIF.
 //!
 //! On-demand pipeline (no continuous capture):
 //! 1. Query target monitor HDR/SDR advanced color state via Win32 DisplayConfig.
 //! 2. Grab a single `R16G16B16A16_FLOAT` scRGB (HDR) or `B8G8R8A8_UNORM` (SDR) frame
 //!    via Windows Graphics Capture (`CreateFreeThreaded`).
-//! 3. Convert scRGB -> 10-bit BT.2020 PQ ST.2084 (or clean sRGB -> BT.709 for SDR).
+//! 3. For True Lossless, save PNG (SDR) or OpenEXR (HDR) directly. Otherwise convert scRGB -> 10-bit BT.2020 PQ ST.2084 (or clean sRGB -> BT.709 for SDR).
 //! 4. Encode to AVIF via libaom or rav1e with explicit CICP `colr` (`nclx`) metadata.
 
 pub mod capture;
@@ -12,6 +12,7 @@ pub mod color;
 pub mod display;
 pub mod encode;
 mod libaom;
+mod lossless;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,16 +47,35 @@ pub struct NativeStillResult {
     pub bytes_written: usize,
 }
 
-/// Captured monitor pixels held in RAM awaiting background AVIF encoding.
+/// Captured monitor pixels held in RAM awaiting background encoding.
 pub struct PreparedNativeCapture {
     pub monitor_name: String,
     pub frame: CapturedFrame,
     pub capture_ms: u128,
 }
 
+impl PreparedNativeCapture {
+    pub fn extension(&self, config: &ScreenshotConfig) -> Result<&'static str> {
+        if config.true_lossless {
+            lossless::extension(&self.frame)
+        } else {
+            Ok("avif")
+        }
+    }
+}
+
 /// Captures the current foreground window handle as an `isize` so it can be sent to a worker thread.
 pub fn current_foreground_hwnd() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
+}
+
+fn capture_options(config: &ScreenshotConfig, preview: bool) -> capture::Options {
+    capture::Options {
+        cursor: config.capture_cursor,
+        gpu: (config.gpu_color_conversion && !config.true_lossless)
+            .then_some(config.chroma_subsampling),
+        preview,
+    }
 }
 
 /// Stage 1: queries the monitor HDR state and grabs a single WGC frame to CPU RAM,
@@ -68,16 +88,14 @@ pub fn capture_native_frame(
     let t0 = Instant::now();
     let monitor = query_target_monitor(foreground_hwnd);
 
-    let options = capture::Options {
-        cursor: config.capture_cursor,
-        gpu: config
-            .gpu_color_conversion
-            .then_some(config.chroma_subsampling),
-        preview,
-    };
+    anyhow::ensure!(
+        !config.true_lossless || monitor.color_state_known,
+        "True Lossless could not determine whether the display is HDR or SDR"
+    );
+    let options = capture_options(config, preview);
     let frame = match capture_monitor_frame(monitor.hmonitor, monitor.hdr_enabled, options) {
         Ok(frame) => frame,
-        Err(hdr_err) if monitor.hdr_enabled => {
+        Err(hdr_err) if monitor.hdr_enabled && !config.true_lossless => {
             warn!(
                 monitor = %monitor.device_name,
                 error = %hdr_err,
@@ -110,7 +128,7 @@ pub fn capture_native_frame(
     })
 }
 
-/// Keep a lossless backend PNG if it fits. Otherwise use the same size-limited SDR
+/// Always keep the original backend PNG in True Lossless mode or if it fits. Otherwise use the same size-limited SDR
 /// encoder as native captures. Only the final, checked image gets a visible extension.
 pub fn finalize_backend_png(
     staged: &Path,
@@ -124,7 +142,7 @@ pub fn finalize_backend_png(
         std::io::BufReader::new(fs::File::open(staged)?),
         image::ImageFormat::Png,
     );
-    if size < config.size_limit_bytes() as u64 {
+    if config.true_lossless || size < config.size_limit_bytes() as u64 {
         let (width, height) = reader.into_dimensions()?;
         fs::rename(staged, png_path)?;
         return Ok(NativeStillResult {
@@ -150,7 +168,7 @@ pub fn finalize_backend_png(
         },
         capture_ms: start.elapsed().as_millis(),
     };
-    encode_and_save_avif(captured, avif_path, config)
+    encode_and_save(captured, avif_path, config)
 }
 
 enum Planes {
@@ -173,13 +191,15 @@ fn prepare_planes(frame: CapturedFrame, config: &ScreenshotConfig) -> Planes {
     }
 }
 
-/// Stage 2 (background worker): converts the captured frame and encodes a 10-bit HDR PQ or
-/// 8-bit SDR AVIF file to `target_path`.
-pub fn encode_and_save_avif(
+/// Save original RGB before any conversion or quality selection in lossless mode.
+pub fn encode_and_save(
     captured: PreparedNativeCapture,
     target_path: &Path,
     config: &ScreenshotConfig,
 ) -> Result<NativeStillResult> {
+    if config.true_lossless {
+        return lossless::save(captured.frame, target_path);
+    }
     let t_encode = Instant::now();
     let width = captured.frame.width;
     let height = captured.frame.height;
@@ -254,15 +274,15 @@ pub fn encode_and_save_avif(
     })
 }
 
-/// Convenience helper performing both Stage 1 (WGC capture) and Stage 2 (AVIF encode + save).
+/// Convenience helper performing both Stage 1 (WGC capture) and Stage 2 (encode + save).
 #[allow(dead_code)]
-pub fn capture_and_save_avif(
+pub fn capture_and_save(
     foreground_hwnd: isize,
     target_path: &Path,
     config: &ScreenshotConfig,
 ) -> Result<NativeStillResult> {
     let captured = capture_native_frame(foreground_hwnd, config, false)?;
-    encode_and_save_avif(captured, target_path, config)
+    encode_and_save(captured, target_path, config)
 }
 
 #[cfg(test)]
@@ -278,6 +298,50 @@ mod tests {
             let [r, g, b, _] = seed.to_le_bytes();
             image::Rgba([r, g, b, 255])
         })
+    }
+
+    #[test]
+    fn lossless_bypasses_gpu_conversion_and_size_limit_for_native_and_obs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = ScreenshotConfig {
+            true_lossless: true,
+            gpu_color_conversion: true,
+            max_size_mb: 1,
+            quality: 1,
+            chroma_subsampling: crate::config::ChromaSubsampling::Cs420,
+            ..Default::default()
+        };
+        assert!(capture_options(&cfg, true).gpu.is_none());
+        let mut rgb = image::DynamicImage::ImageRgba8(noisy_frame(801, 601)).into_rgb8();
+        let original = rgb.clone();
+        for pixel in rgb.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        let captured = PreparedNativeCapture {
+            monitor_name: "Synthetic".into(),
+            capture_ms: 0,
+            frame: CapturedFrame {
+                width: rgb.width(),
+                height: rgb.height(),
+                pixels: CapturedPixels::Bgr8Srgb(rgb.into_raw()),
+            },
+        };
+        assert_eq!(captured.extension(&cfg)?, "png");
+        assert_eq!(captured.extension(&ScreenshotConfig::default())?, "avif");
+        let native = dir.path().join("native.png");
+        let saved = encode_and_save(captured, &native, &cfg)?;
+        assert!(saved.bytes_written > cfg.size_limit_bytes());
+        assert!(image::open(&native)?.into_rgb8() == original);
+
+        let staged = dir.path().join("obs.png.tmp");
+        let png = dir.path().join("obs.png");
+        let avif = dir.path().join("obs.avif");
+        fs::copy(&native, &staged)?;
+        let saved = finalize_backend_png(&staged, &png, &avif, &cfg)?;
+        assert_eq!(saved.path, png);
+        assert!(fs::read(&native)? == fs::read(&png)?);
+        assert!(!avif.exists());
+        Ok(())
     }
 
     #[test]
@@ -341,7 +405,7 @@ mod tests {
             },
             capture_ms: 0,
         };
-        let result = encode_and_save_avif(
+        let result = encode_and_save(
             captured,
             Path::new("target/synthetic-hdr.avif"),
             &ScreenshotConfig::default(),
@@ -370,7 +434,7 @@ mod tests {
             capture_ms: 0,
         };
         let start = Instant::now();
-        let result = encode_and_save_avif(
+        let result = encode_and_save(
             captured,
             Path::new("target/synthetic-4k.avif"),
             &ScreenshotConfig::default(),
@@ -477,8 +541,7 @@ mod tests {
         let capture_ms = captured.capture_ms;
 
         let t_enc = Instant::now();
-        let res =
-            encode_and_save_avif(captured, &out_path, &cfg).expect("live AVIF encode/save failed");
+        let res = encode_and_save(captured, &out_path, &cfg).expect("live AVIF encode/save failed");
         let encode_ms = t_enc.elapsed().as_millis();
         let total_ms = t0.elapsed().as_millis();
 

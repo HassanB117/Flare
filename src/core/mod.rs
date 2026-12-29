@@ -332,7 +332,7 @@ impl CoreController {
             let _ = handle.send(HostToUiMessage::Shutdown);
         }
         // An in-flight native grab may still need OBS. Once capture finishes,
-        // stop recording without waiting for potentially slow AVIF encodes.
+        // stop recording without waiting for potentially slow encodes.
         self.screenshots.close();
         while let Some(shot) = self.backend_shots.recv().await {
             self.backend_shot(shot).await;
@@ -637,7 +637,7 @@ impl CoreController {
                 self.share_long_press_fired = false;
 
                 if should_snap {
-                    info!("Xbox Share one-click detected -> capturing native AVIF screenshot");
+                    info!("Xbox Share one-click detected -> taking screenshot");
                     self.handle_take_screenshot();
                 }
             }

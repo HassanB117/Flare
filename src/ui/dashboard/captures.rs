@@ -13,6 +13,7 @@ use windows::core::{PCWSTR, w};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureKind {
     Avif,
+    Exr,
     Png,
     Video,
 }
@@ -21,18 +22,20 @@ impl CaptureKind {
     pub fn badge(self) -> &'static str {
         match self {
             Self::Avif => "AVIF",
+            Self::Exr => "EXR",
             Self::Png => "PNG",
             Self::Video => "VIDEO",
         }
     }
 
     pub fn is_screenshot(self) -> bool {
-        matches!(self, Self::Avif | Self::Png)
+        matches!(self, Self::Avif | Self::Exr | Self::Png)
     }
 
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
             "avif" => Some(Self::Avif),
+            "exr" => Some(Self::Exr),
             "png" | "jpg" | "jpeg" | "webp" => Some(Self::Png),
             "mp4" | "mkv" | "mov" | "webm" => Some(Self::Video),
             _ => None,
@@ -182,6 +185,8 @@ mod tests {
         assert_eq!(CaptureKind::from_extension("avif"), Some(CaptureKind::Avif));
         assert_eq!(CaptureKind::from_extension("MP4"), Some(CaptureKind::Video));
         assert_eq!(CaptureKind::from_extension("png"), Some(CaptureKind::Png));
+        assert_eq!(CaptureKind::from_extension("EXR"), Some(CaptureKind::Exr));
+        assert!(CaptureKind::Exr.is_screenshot());
         assert_eq!(CaptureKind::from_extension("txt"), None);
     }
 }

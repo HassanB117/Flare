@@ -47,9 +47,19 @@ Captures go to `%USERPROFILE%\Videos\Flare` by default. Under **Settings → Gen
 
 The shutter sound confirms that Flare captured a frame. The preview confirms the file was saved. Flare can capture a second screenshot while saving the first. It saves shots in order and finishes accepted shots before quitting. If both slots are busy, Flare skips additional shots and reports that it is busy.
 
-Flare captures native-resolution 10-bit HDR or SDR AVIF. New configurations start at quality 100 with 4:4:4 chroma and a file size limit of 8 MB. Flare lowers the encoding quality as needed to fit the cap while keeping the original resolution and HDR metadata. The built-in rav1e encoder reuses one prepared frame across quality retries. Adjust the limit and quality under **Settings → Screenshots**.
+Turn on **Settings → Screenshots → True Lossless** to preserve the RGB values returned by Windows. There is no size cap or automatic quality reduction. Files can be large.
 
-**GPU color conversion (experimental)** is off by default. Enable it in **Settings → Screenshots** to convert the captured frame and generate its popup with Direct3D 11 before readback. This avoids holding both the full RGB frame and the converted planes in CPU memory. The GPU needs a temporary output buffer and the first use compiles a shader. If the GPU is already busy, CPU conversion may be faster. Flare tries CPU conversion on the same frame if the GPU path fails. Small rounding differences between the two paths are possible.
+| Capture source | True Lossless file | What Flare keeps |
+| --- | --- | --- |
+| Native SDR | PNG | 8-bit sRGB values for each channel |
+| Native HDR | OpenEXR (.exr) | Linear scRGB values in 16-bit floating point, including negative values and bright highlights |
+| OBS selected directly | PNG | The original file supplied by OBS |
+
+Use an OpenEXR viewer for HDR files. Flare tone maps the preview only. With True Lossless enabled, failed native captures report an error instead of switching to SDR or OBS. If you select OBS directly by turning off **Native HDR and SDR screenshots**, the PNG reflects the OBS scene and its color processing.
+
+**AVIF is the default** for native screenshots. New configurations start at quality 100 with 4:4:4 chroma and an 8 MB file size limit. Even at quality 100, AVIF can change pixel values. Flare lowers quality as needed to fit the cap while keeping the original resolution and HDR metadata. The built-in rav1e encoder reuses one prepared frame across quality retries. Turning off True Lossless restores your previous AVIF settings.
+
+**GPU color conversion (experimental)** applies only to native AVIF and is off by default. Enable it in **Settings → Screenshots** to convert the captured frame and generate its popup with Direct3D 11 before readback. This avoids holding both the full RGB frame and the converted planes in CPU memory. The GPU needs a temporary output buffer and the first use compiles a shader. If the GPU is already busy, CPU conversion may be faster. Flare tries CPU conversion on the same frame if the GPU path fails. Small rounding differences between the two paths are possible.
 
 ## Replays and recording
 
@@ -95,7 +105,7 @@ cargo test --locked --features native-aom
 cargo build --release --locked --features native-aom
 ```
 
-Leave **Fast AVIF encoding** on to use the bundled libaom encoder. It reads Flare's YUV planes directly, including during size-limit retries. The log identifies this path as `libaom-native` or `libaom-native-allintra`. If the codec fails, Flare tries FFmpeg when installed and then rav1e. Turning the setting off selects rav1e directly. The same file-size limit applies to every encoder.
+Leave **Fast AVIF encoding** on to use the bundled libaom encoder. It reads Flare's YUV planes directly, including during size-limit retries. The log identifies this path as `libaom-native` or `libaom-native-allintra`. If the codec fails, Flare tries FFmpeg when installed and then rav1e. Turning the setting off selects rav1e directly. The same file-size limit applies to every AVIF encoder.
 
 When distributing a build with libaom, include the [license](licenses/libaom-LICENSE.txt) and [patent notice](licenses/libaom-PATENTS.txt).
 

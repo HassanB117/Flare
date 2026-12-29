@@ -486,12 +486,50 @@ impl FlareDashboardApp {
         if setting_toggle_row(
             ui,
             "Native HDR and SDR screenshots",
-            "Save 10-bit AVIF screenshots directly, even when OBS is offline.",
+            "Capture the active display with Windows. Turn off to use the OBS scene.",
             &mut self.state.config.screenshots.native_hdr_avif,
         ) {
             config_changed = true;
         }
 
+        let native = self.state.config.screenshots.native_hdr_avif;
+        config_changed |= setting_toggle_row(
+            ui,
+            "True Lossless",
+            if native {
+                "Keep every RGB value. Save SDR as PNG and HDR as OpenEXR, with no size limit."
+            } else {
+                "Keep the original OBS PNG at any size. Select native capture for HDR OpenEXR."
+            },
+            &mut self.state.config.screenshots.true_lossless,
+        );
+        let lossless = self.state.config.screenshots.true_lossless;
+        if !lossless {
+            config_changed |= self.avif_settings(ui);
+        } else if native {
+            ui.label(RichText::new("Files can be large. HDR requires an EXR viewer. If capture fails, Flare reports an error and skips SDR and OBS fallbacks.").size(12.5).color(TEXT_SECONDARY));
+        }
+        if native {
+            config_changed |= setting_toggle_row(
+                ui,
+                "Include Mouse Cursor",
+                "Show the cursor in native screenshots.",
+                &mut self.state.config.screenshots.capture_cursor,
+            );
+            if !lossless {
+                config_changed |= setting_toggle_row(
+                    ui,
+                    "Use OBS if native capture fails",
+                    "OBS saves PNG when it fits. Larger screenshots are converted to SDR AVIF.",
+                    &mut self.state.config.screenshots.fallback_to_backend,
+                );
+            }
+        }
+        config_changed
+    }
+
+    fn avif_settings(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut config_changed = false;
         if setting_toggle_row(
             ui,
             "GPU color conversion (experimental)",
@@ -576,24 +614,6 @@ impl FlareDashboardApp {
                 config_changed = true;
             }
         });
-
-        if setting_toggle_row(
-            ui,
-            "Include Mouse Cursor",
-            "Show the cursor in native AVIF screenshots",
-            &mut self.state.config.screenshots.capture_cursor,
-        ) {
-            config_changed = true;
-        }
-
-        if setting_toggle_row(
-            ui,
-            "Use OBS if native capture fails",
-            "OBS saves PNG when it fits. Larger screenshots are converted to SDR AVIF.",
-            &mut self.state.config.screenshots.fallback_to_backend,
-        ) {
-            config_changed = true;
-        }
 
         config_changed
     }

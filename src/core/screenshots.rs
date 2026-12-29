@@ -16,7 +16,7 @@ use super::{CoreController, UiCommand};
 use crate::backend::BackendStatus;
 use crate::backend::native_still::{
     NativeStillResult, PreparedNativeCapture, capture_native_frame, current_foreground_hwnd,
-    encode_and_save_avif, finalize_backend_png,
+    encode_and_save, finalize_backend_png,
 };
 use crate::config::{NotificationConfig, ScreenshotConfig, SoundCue};
 use crate::ui::notify::{self, CueKind};
@@ -140,7 +140,7 @@ impl Request {
                     .and_then(|res| res);
             match result {
                 Ok(frame) => return Ok(Frame::Native(frame)),
-                Err(err) if self.config.fallback_to_backend => {
+                Err(err) if self.config.fallback_to_backend && !self.config.true_lossless => {
                     warn!(error=%err,"Native screenshot failed, checking backend");
                     native_error = Some(err);
                 }
@@ -178,9 +178,13 @@ impl Request {
                 let dequeued = Instant::now();
                 // Filename checks can touch a slow drive. Only do them after
                 // acquisition, on the single save worker, in capture order.
-                let avif = reserve_capture_path(&directory, timestamp, "avif");
                 match frame {
                     Frame::Native(mut captured) => {
+                        let path = reserve_capture_path(
+                            &directory,
+                            timestamp,
+                            captured.extension(&config)?,
+                        );
                         let preview_start = Instant::now();
                         let preview = if show_preview {
                             Thumbnail::take_from_frame(&mut captured.frame)
@@ -188,7 +192,7 @@ impl Request {
                             None
                         };
                         let preview_ms = preview_start.elapsed().as_millis();
-                        let saved = encode_and_save_avif(captured, avif.path(), &config)?;
+                        let saved = encode_and_save(captured, path.path(), &config)?;
                         debug!(
                             acquire_ms = acquired.duration_since(started).as_millis(),
                             queue_ms = dequeued.duration_since(acquired).as_millis(),
@@ -199,6 +203,7 @@ impl Request {
                         Ok((saved, preview))
                     }
                     Frame::Backend(staged) => {
+                        let avif = reserve_capture_path(&directory, timestamp, "avif");
                         let png = reserve_capture_path(&directory, timestamp, "png");
                         let saved =
                             finalize_backend_png(staged.path(), png.path(), avif.path(), &config);

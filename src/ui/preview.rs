@@ -32,7 +32,7 @@ pub(super) const THUMB_W: i32 = PREVIEW_SIZE[0] as i32;
 pub(super) const THUMB_H: i32 = PREVIEW_SIZE[1] as i32;
 const DISPLAY_MS: u32 = 3200;
 
-/// A fixed-size BGRA image sampled before AVIF encoding, on the GPU or CPU.
+/// A fixed-size BGRA image sampled before encoding, on the GPU or CPU.
 pub struct Thumbnail(Vec<u8>);
 
 impl Thumbnail {
@@ -574,7 +574,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "manual benchmark for 1440p HDR conversion, save and thumbnail with FFmpeg"]
     async fn hdr_save_latency() {
-        use crate::backend::native_still::{PreparedNativeCapture, encode_and_save_avif};
+        use crate::backend::native_still::{PreparedNativeCapture, encode_and_save};
         use std::time::Instant;
 
         let (width, height) = (2560, 1440);
@@ -603,7 +603,7 @@ mod tests {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let start = Instant::now();
         let preview = Thumbnail::take_from_frame(&mut capture.frame).unwrap();
-        let saved = encode_and_save_avif(capture, out, &Default::default()).unwrap();
+        let saved = encode_and_save(capture, out, &Default::default()).unwrap();
         let popup = Preview::new(
             CaptureKind::Screenshot {
                 hdr: true,

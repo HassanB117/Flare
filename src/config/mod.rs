@@ -133,7 +133,9 @@ pub enum ChromaSubsampling {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ScreenshotConfig {
-    /// Use native Windows Graphics Capture -> 10-bit HDR / SDR AVIF encoder (0% idle overhead).
+    /// Store native RGB as PNG or OpenEXR, or keep the original OBS PNG.
+    pub true_lossless: bool,
+    /// Use native Windows Graphics Capture for HDR and SDR screenshots.
     pub native_hdr_avif: bool,
     /// Opt in to D3D11 color conversion before CPU readback.
     pub gpu_color_conversion: bool,
@@ -284,6 +286,7 @@ impl ScreenshotConfig {
 impl Default for ScreenshotConfig {
     fn default() -> Self {
         Self {
+            true_lossless: false,
             native_hdr_avif: true,
             gpu_color_conversion: false,
             prefer_libaom: true,
@@ -401,6 +404,7 @@ mod tests {
         assert!(parsed.organize_by_game);
         assert_eq!(parsed.backend.obs.profile, "FlareCapture");
         assert_eq!(parsed.backend.obs.collection, "FlareCapture");
+        assert!(!parsed.screenshots.true_lossless);
         assert!(parsed.screenshots.native_hdr_avif);
         assert!(!parsed.screenshots.gpu_color_conversion);
         assert_eq!(
@@ -411,6 +415,17 @@ mod tests {
         assert_eq!(parsed.screenshots.speed, 4);
         assert_eq!(parsed.screenshots.size_limit_bytes(), 8_000_000);
         assert_eq!(parsed.backend.obs.video_bitrate_kbps, 19_808);
+    }
+
+    #[test]
+    fn lossless_roundtrip_keeps_avif_preferences() {
+        let config: Config =
+            toml::from_str("[screenshots]\ntrue_lossless = true\nquality = 72\nmax_size_mb = 2")
+                .unwrap();
+        let saved: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(saved.screenshots.true_lossless);
+        assert_eq!(saved.screenshots.quality, 72);
+        assert_eq!(saved.screenshots.max_size_mb, 2);
     }
 
     #[test]
