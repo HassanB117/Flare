@@ -2,14 +2,14 @@
 
 Flare is a Windows 11 tray app for taking HDR screenshots, saving instant replays, and recording games with OBS Studio. It files captures by game and shows a small preview when each save completes.
 
-**[Flare v1.0.0 for Windows](https://github.com/HassanB117/Flare/releases/tag/v1.0.0)** · [Report an issue](https://github.com/HassanB117/Flare/issues/new)
+**[Latest Windows release](https://github.com/HassanB117/Flare/releases/latest)** · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/HassanB117/Flare/issues/new)
 
 The original v1.0.0 ZIP was withdrawn after Microsoft Defender detections. Leave flagged files in quarantine. The revised package has `-r2` in its filename and a new SHA-256 checksum.
 
 ## Getting started
 
 1. Install [OBS Studio](https://obsproject.com/download) for replays and recordings. Close OBS before the initial Flare setup so it can configure OBS WebSocket.
-2. Extract `Flare-v1.0.0-windows-x64-r2.zip` and run `flare.exe`. Flare runs in the Windows notification area.
+2. Extract the Windows x64 ZIP from the latest release and run `flare.exe`. Flare runs in the Windows notification area.
 3. Review the detected settings and select **Set up OBS** to create the dedicated `FlareCapture` profile and scene collection. Left-click the flame in the tray to open the dashboard. Right-click to take a screenshot, save a replay, start or stop recording, pause or resume the replay buffer, or switch the engine between standby and active.
 
 Flare targets 64-bit Windows 11. Native screenshots also work when OBS is offline. FFmpeg on `PATH` enables video thumbnails and, when it includes libaom, fast AVIF encoding. Builds with the optional `native-aom` feature can use libaom directly without FFmpeg.
@@ -98,16 +98,17 @@ To compare CPU and GPU conversion on a live Windows monitor, run `cargo test --r
 
 ### Optional in-process AVIF encoder
 
-Install CMake and NASM and put both on `PATH` alongside the Windows build tools. For an x64 MSVC build, run
+The v1.1.0 Windows package includes this encoder. For a local build, put CMake (4.2 or newer for Visual Studio 2026), NASM and Perl on `PATH` alongside the Windows build tools. Git for Windows includes Perl in its `usr\bin` directory. For an x64 MSVC build, run
 
 ```powershell
-cargo test --locked --features native-aom
-cargo build --release --locked --features native-aom
+./scripts/package-windows.ps1
 ```
 
 Leave **Fast AVIF encoding** on to use the bundled libaom encoder. It reads Flare's YUV planes directly, including during size-limit retries. The log identifies this path as `libaom-native` or `libaom-native-allintra`. If the codec fails, Flare tries FFmpeg when installed and then rav1e. Turning the setting off selects rav1e directly. The same file-size limit applies to every AVIF encoder.
 
 When distributing a build with libaom, include the [license](licenses/libaom-LICENSE.txt) and [patent notice](licenses/libaom-PATENTS.txt).
+
+The PowerShell script tests and builds the optimized x64 release with `native-aom` and matches Rust's static MSVC runtime to libaom. It writes the ZIP and SHA-256 checksum under `target/dist` without publishing them.
 
 ## Feedback
 

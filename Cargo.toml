@@ -1,6 +1,6 @@
 [package]
 name = "flare"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Ultra-lightweight Windows 11 HDR screen and game capture companion for OBS"
 license = "MIT"
