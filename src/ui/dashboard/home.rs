@@ -100,20 +100,44 @@ fn keycaps(p: &Painter, mut x: f32, y: f32, binding: &str) -> f32 {
 
 impl FlareDashboardApp {
     pub(super) fn render_home_tab(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let mut rect = ui.max_rect();
-        rect.set_width(rect.width().min(1230.));
-        rect.set_height(rect.height().min(660.));
-        rect = rect.translate(ui.max_rect().center() - rect.center());
+        let size = ui.available_size();
+        if size.x < 712. || size.y > size.x {
+            return ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let size = vec2(ui.available_width().min(660.), size.y.clamp(600., 920.));
+                    let rect = Rect::from_center_size(
+                        ui.max_rect().center_top() + vec2(0., size.y / 2.),
+                        size,
+                    );
+                    ui.advance_cursor_after_rect(rect);
+                    self.draw_home(ui, rect, true)
+                })
+                .inner;
+        }
+        let rect = Rect::from_center_size(ui.max_rect().center(), size.min(vec2(1230., 660.)));
+        self.draw_home(ui, rect, false)
+    }
+
+    fn draw_home(&mut self, ui: &mut egui::Ui, rect: Rect, stacked: bool) -> Option<Action> {
         let p = ui.painter().clone();
         let narrow = rect.width() < 840.;
         let gap = if narrow { 18. } else { 30. };
-        let top = rect.top() + rect.height() * 0.215;
+        let top = rect.top() + if stacked { 148. } else { rect.height() * 0.215 };
         let bottom = rect.bottom() - 46.;
-        let split = rect.left() + rect.width() * 0.54;
         let rule = Stroke::new(1., BORDER_SUBTLE);
         p.hline(rect.x_range(), top, rule);
         p.hline(rect.x_range(), bottom, rule);
-        p.vline(split, top + gap..=bottom - gap, rule);
+        let body = Rect::from_min_max(pos2(rect.left() + 6., top), pos2(rect.right() - 6., bottom));
+        let (actions, details) = if stacked {
+            let mid = body.center().y;
+            p.hline(rect.x_range(), mid, rule);
+            (body.with_max_y(mid), body.with_min_y(mid))
+        } else {
+            let split = rect.left() + rect.width() * 0.54;
+            p.vline(split, top + gap..=bottom - gap, rule);
+            (body.with_max_x(split - gap), body.with_min_x(split + gap))
+        };
         let duration = format_replay_duration(self.state.config.backend.obs.replay_buffer_seconds);
         let recording = matches!(
             self.state.status,
@@ -165,7 +189,11 @@ impl FlareDashboardApp {
             duration.clone()
         };
         let radius = ((top - rect.top()) * 0.36).min(38.);
-        let y = (rect.top() + top) * 0.5 - 5.;
+        let y = if stacked {
+            rect.top() + 40.
+        } else {
+            (rect.top() + top) * 0.5 - 5.
+        };
         let x = rect.left() + radius + 5.;
         ring(
             &p,
@@ -198,6 +226,7 @@ impl FlareDashboardApp {
             font(15.),
             TEXT_SECONDARY,
         );
+        let y = if stacked { top - 34. } else { y };
         let mut right = rect.right();
         let mut command = None;
         let mut button = |text: &str, glyph: &str, action: Action| {
@@ -246,11 +275,16 @@ impl FlareDashboardApp {
                 Action::ToggleReplayBuffer,
             );
         }
-        let heading = top + (bottom - top) * 0.16;
+        let inset = if stacked {
+            27.
+        } else {
+            actions.height() * 0.16
+        };
+        let heading = actions.top() + inset;
         let start = heading + 22.;
-        let height = bottom - start - gap * 0.8;
-        let left = rect.left() + 6.;
-        let right = split + gap;
+        let height = actions.bottom() - start - gap * 0.8;
+        let left = actions.left();
+        let right = details.left();
         let head = bold(if narrow { 19. } else { 22. });
         p.text(
             pos2(left, heading),
@@ -260,7 +294,7 @@ impl FlareDashboardApp {
             TEXT_PRIMARY,
         );
         let settings = p.text(
-            pos2(right, heading),
+            pos2(right, details.top() + inset),
             Align2::LEFT_CENTER,
             "Capture settings",
             head,
@@ -310,7 +344,7 @@ impl FlareDashboardApp {
         {
             let row = Rect::from_min_size(
                 pos2(left, start + i as f32 * height / 3.),
-                vec2(split - gap - left, height / 3.),
+                vec2(actions.width(), height / 3.),
             );
             if i != 0 {
                 p.hline(row.x_range(), row.top(), rule);
@@ -370,9 +404,15 @@ impl FlareDashboardApp {
             IdleMode::OnDemand => "On-Demand",
         };
         let screen = display.tray_label();
+        let encoder = self.profile.encoder.as_deref().unwrap_or("OBS");
+        let video_format = match self.state.video_hdr.filter(|_| ready) {
+            Some(true) => format!("{encoder} · 10-bit HDR"),
+            Some(false) => format!("{encoder} · 8-bit SDR"),
+            None => encoder.to_owned(),
+        };
         for (i, (name, value)) in [
             ("Video", self.profile.video.as_deref().unwrap_or("—")),
-            ("Encoder", self.profile.encoder.as_deref().unwrap_or("—")),
+            ("Encoder", video_format.as_str()),
             ("Display", screen.trim_start_matches("Display: ")),
             (
                 "Screenshots",
@@ -387,7 +427,7 @@ impl FlareDashboardApp {
         .into_iter()
         .enumerate()
         {
-            let y = start + (i as f32 + 0.5) * height / 5.;
+            let y = details.top() + inset + 22. + (i as f32 + 0.5) * height / 5.;
             p.text(
                 pos2(right, y),
                 Align2::LEFT_CENTER,
@@ -465,38 +505,95 @@ mod tests {
         );
     }
 
+    fn dashboard() -> FlareDashboardApp {
+        FlareDashboardApp::from_snapshot(
+            DashboardSnapshot {
+                sound_available: true,
+                recording_started: None,
+                status: BackendStatus::Ready {
+                    replay_active: true,
+                    recording_active: false,
+                },
+                video_update: VideoUpdate::Current,
+                video_hdr: None,
+                display: crate::backend::native_still::display::DisplayColorSummary {
+                    width: 2560,
+                    height: 1440,
+                    hdr_enabled: true,
+                    bits_per_channel: 10,
+                },
+                config: Config::default(),
+                autostart_enabled: false,
+                gamebar_overridden: false,
+                xbox_share_status: XboxShareRuntimeStatus::default(),
+                obs_setup_ready: true,
+                obs_missing_items: vec![],
+            },
+            mpsc::channel().1,
+        )
+    }
+
     #[test]
-    fn home_clicks_dispatch_actions_and_navigation_at_both_sizes() {
+    fn dashboard_text_fits_minimum_width() {
+        use settings::Section;
+        let mut app = dashboard();
+        let folder = tempfile::tempdir().unwrap();
+        app.state.config.output_dir = folder.path().to_owned();
+        let ctx = egui::Context::default();
+        apply_flare_theme(&ctx);
+        let mut overflow = Vec::new();
+        for (tab, section) in [
+            (Tab::Home, Section::General),
+            (Tab::Captures, Section::General),
+            (Tab::Hotkeys, Section::General),
+            (Tab::Settings, Section::General),
+            (Tab::Settings, Section::Engine),
+            (Tab::Settings, Section::Screenshots),
+            (Tab::Settings, Section::Video),
+            (Tab::Settings, Section::Sound),
+        ] {
+            app.tab = tab;
+            app.section = section;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 480.))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.render_top_bar(ui);
+                egui::CentralPanel::default()
+                    .frame(Frame::new().inner_margin(Margin::symmetric(24, 16)))
+                    .show(ui, |ui| match tab {
+                        Tab::Home => {
+                            app.render_home_tab(ui);
+                        }
+                        Tab::Captures => app.render_library(ui),
+                        Tab::Hotkeys => app.render_hotkeys_tab(ui),
+                        Tab::Settings => app.render_settings_tab(ui),
+                    });
+            });
+            output.textures_delta.clear();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    let bounds = text.visual_bounding_rect();
+                    if bounds.left() < -1. || bounds.right() > 501. {
+                        overflow.push((tab, section, text.galley.text().to_owned(), bounds));
+                    }
+                }
+            }
+        }
+        assert!(overflow.is_empty(), "{overflow:?}");
+    }
+
+    #[test]
+    fn home_clicks_dispatch_actions_and_navigation_across_layouts() {
         for (size, ys) in [
+            (vec2(520., 860.), [360., 430., 500.]),
             (vec2(760., 480.), [240., 300., 360.]),
             (vec2(1000., 576.), [290., 370., 450.]),
         ] {
             let ctx = egui::Context::default();
             apply_flare_theme(&ctx);
-            let mut app = FlareDashboardApp::from_snapshot(
-                DashboardSnapshot {
-                    sound_available: true,
-                    recording_started: None,
-                    status: BackendStatus::Ready {
-                        replay_active: true,
-                        recording_active: false,
-                    },
-                    video_update: VideoUpdate::Current,
-                    display: crate::backend::native_still::display::DisplayColorSummary {
-                        width: 2560,
-                        height: 1440,
-                        hdr_enabled: true,
-                        bits_per_channel: 10,
-                    },
-                    config: Config::default(),
-                    autostart_enabled: false,
-                    gamebar_overridden: false,
-                    xbox_share_status: XboxShareRuntimeStatus::default(),
-                    obs_setup_ready: true,
-                    obs_missing_items: vec![],
-                },
-                mpsc::channel().1,
-            );
+            let mut app = dashboard();
             let mut click = |pos| {
                 let mut action = None;
                 for event in [None, Some(true), Some(false)] {
@@ -538,7 +635,11 @@ mod tests {
                 click(pos2(140., size.y - 30.)),
                 Some(Action::OpenCapturesFolder)
             ));
-            click(pos2(240., 26.));
+            click(if size.x < 760. {
+                pos2(190., 70.)
+            } else {
+                pos2(240., 26.)
+            });
             assert_eq!(app.tab, Tab::Captures);
         }
     }

@@ -12,7 +12,7 @@ use windows::Win32::Media::Audio::{
 use windows::core::PCWSTR;
 
 pub const CUES: [(SoundCue, &str); 5] = [
-    (SoundCue::Screenshot, "Screenshot saved"),
+    (SoundCue::Screenshot, "Screenshot shutter"),
     (SoundCue::Replay, "Replay saved"),
     (SoundCue::Start, "Recording started"),
     (SoundCue::Stop, "Recording stopped"),

@@ -151,7 +151,7 @@ impl FlareDashboardApp {
                 ..
             }
         );
-        ui.horizontal(|ui| {
+        let heading = |ui: &mut egui::Ui| {
             ui.label(RichText::new("Library").font(bold(24.)));
             ui.colored_label(
                 if ready { ACCENT_GREEN } else { TEXT_SECONDARY },
@@ -161,6 +161,15 @@ impl FlareDashboardApp {
                     "Replay inactive"
                 },
             );
+        };
+        let compact = ui.available_width() < 640.;
+        if compact {
+            ui.horizontal(heading);
+        }
+        ui.horizontal(|ui| {
+            if !compact {
+                heading(ui);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button(if recording {
@@ -257,14 +266,27 @@ impl Library {
         self.update(ui.ctx(), folder);
         self.cache.receive(ui.ctx());
         let mut changed = false;
+        let compact = ui.available_width() < 650.;
+        let search = |ui: &mut egui::Ui, query: &mut String| {
+            let width = if compact {
+                ui.available_width()
+            } else {
+                (ui.available_width() - 510.).clamp(130., 320.)
+            };
+            ui.add(
+                TextEdit::singleline(query)
+                    .desired_width(width)
+                    .hint_text("Search captures"),
+            )
+            .changed()
+        };
+        if compact {
+            changed |= search(ui, &mut self.search);
+        }
         ui.horizontal(|ui| {
-            changed |= ui
-                .add(
-                    TextEdit::singleline(&mut self.search)
-                        .desired_width((ui.available_width() - 510.).clamp(130., 320.))
-                        .hint_text("Search captures"),
-                )
-                .changed();
+            if !compact {
+                changed |= search(ui, &mut self.search);
+            }
             ComboBox::from_id_salt("game")
                 .width(132.)
                 .truncate()

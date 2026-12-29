@@ -53,17 +53,22 @@ impl<T: Pod> Frame<'_, T> {
         };
         // Below-normal priority can starve the encoder in CPU-bound games. Limit
         // parallelism on the fast path instead so the game has CPU time too.
-        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let threads = if all_intra {
-            cpus.div_ceil(2).min(8)
-        } else {
-            cpus.min(16)
-        };
+        let threads = super::screenshot_workers();
         let mut command = Command::new(exe);
         command
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .args([
-                "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", format,
+                "-v",
+                "error",
+                "-nostdin",
+                "-filter_threads",
+                "1",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                format,
             ])
             .args(["-s", &format!("{}x{}", self.width, self.height)])
             // Set input color properties before -i to prevent range conversion.

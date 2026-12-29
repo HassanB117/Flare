@@ -125,9 +125,10 @@ impl FlareDashboardApp {
     pub(super) fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
         let previous_bitrate = self.state.config.backend.obs.video_bitrate_kbps;
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Settings").font(bold(24.0)));
-            ui.add_space(12.0);
+        ui.label(RichText::new("Settings").font(bold(24.0)));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding.x = 7.;
+            ui.spacing_mut().item_spacing.x = 5.;
             for (section, title) in [
                 (Section::General, "General"),
                 (Section::Video, "Video & replay"),
@@ -256,7 +257,7 @@ impl FlareDashboardApp {
             },
             &mut cfg.sound,
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Sound pack").font(bold(15.)));
             ui.add_space(14.);
             for (pack, label) in [
@@ -531,7 +532,7 @@ impl FlareDashboardApp {
         });
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("AV1 Encode Speed (10 = fastest)").color(TEXT_SECONDARY));
+            ui.label(RichText::new("AV1 speed (10 = fastest)").color(TEXT_SECONDARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let resp = ui.add(Slider::new(
                     &mut self.state.config.screenshots.speed,
@@ -543,32 +544,28 @@ impl FlareDashboardApp {
             });
         });
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Chroma Subsampling").color(TEXT_SECONDARY));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .selectable_label(
-                        self.state.config.screenshots.chroma_subsampling
-                            == ChromaSubsampling::Cs444,
-                        "4:4:4 (Best Quality)",
-                    )
-                    .clicked()
-                {
-                    self.state.config.screenshots.chroma_subsampling = ChromaSubsampling::Cs444;
-                    config_changed = true;
-                }
-                if ui
-                    .selectable_label(
-                        self.state.config.screenshots.chroma_subsampling
-                            == ChromaSubsampling::Cs420,
-                        "4:2:0 (Smaller / Universal)",
-                    )
-                    .clicked()
-                {
-                    self.state.config.screenshots.chroma_subsampling = ChromaSubsampling::Cs420;
-                    config_changed = true;
-                }
-            });
+        ui.label(RichText::new("Chroma Subsampling").color(TEXT_SECONDARY));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(
+                    self.state.config.screenshots.chroma_subsampling == ChromaSubsampling::Cs444,
+                    "4:4:4 (Best Quality)",
+                )
+                .clicked()
+            {
+                self.state.config.screenshots.chroma_subsampling = ChromaSubsampling::Cs444;
+                config_changed = true;
+            }
+            if ui
+                .selectable_label(
+                    self.state.config.screenshots.chroma_subsampling == ChromaSubsampling::Cs420,
+                    "4:2:0 (Smaller / Universal)",
+                )
+                .clicked()
+            {
+                self.state.config.screenshots.chroma_subsampling = ChromaSubsampling::Cs420;
+                config_changed = true;
+            }
         });
 
         if setting_toggle_row(
@@ -594,19 +591,40 @@ impl FlareDashboardApp {
 
     fn video_settings(&mut self, ui: &mut egui::Ui) -> bool {
         let mut config_changed = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Video & replay").font(bold(18.0)).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Set up or reset OBS…").clicked() {
-                    self.trigger(SimpleDashboardAction::RunBackendSetup);
-                }
-                if ui.button("Open config.toml").clicked() {
-                    self.trigger(SimpleDashboardAction::OpenConfigFile);
-                }
-            });
+        ui.label(RichText::new("Video & replay").font(bold(18.0)).strong());
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Set up or reset OBS…").clicked() {
+                self.trigger(SimpleDashboardAction::RunBackendSetup);
+            }
+            if ui.button("Open config.toml").clicked() {
+                self.trigger(SimpleDashboardAction::OpenConfigFile);
+            }
         });
         ui.add_space(8.0);
 
+        if matches!(self.state.status, BackendStatus::Ready { .. }) {
+            let mode = match self.state.video_hdr {
+                Some(true) => "10-bit HDR (Rec. 2100 PQ)",
+                Some(false) => "8-bit SDR (Rec. 709)",
+                None => "Unknown",
+            };
+            let mismatch = self.state.video_hdr == Some(!self.state.display.hdr_enabled);
+            ui.colored_label(
+                if mismatch {
+                    ACCENT_AMBER
+                } else {
+                    TEXT_SECONDARY
+                },
+                format!(
+                    "OBS video: {mode}{}",
+                    if mismatch {
+                        " · Display mode differs"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
         let obs = &mut self.state.config.backend.obs;
         let current_rb = obs.replay_buffer_seconds;
         ui.label(RichText::new("Video size per minute").size(13.5).strong());
@@ -680,37 +698,35 @@ impl FlareDashboardApp {
             format!("{ram_cap_mb} MB")
         };
 
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Replay Buffer Length: {}",
-                        format_replay_duration(current_rb)
-                    ))
-                    .size(13.5)
-                    .strong(),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "15 sec to 15 min · planned OBS memory limit {ram_label}"
-                    ))
-                    .size(13.0)
-                    .color(TEXT_SECONDARY),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let resp = ui.add(
-                    Slider::new(
-                        &mut self.state.config.backend.obs.replay_buffer_seconds,
-                        MIN_REPLAY_BUFFER_SECONDS..=MAX_REPLAY_BUFFER_SECONDS,
-                    )
-                    .step_by(15.0)
-                    .custom_formatter(|v, _| format_replay_duration(v.round() as u32)),
-                );
-                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                    config_changed = true;
-                }
-            });
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Replay Buffer Length: {}",
+                    format_replay_duration(current_rb)
+                ))
+                .size(13.5)
+                .strong(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "15 sec to 15 min · planned OBS memory limit {ram_label}"
+                ))
+                .size(13.0)
+                .color(TEXT_SECONDARY),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            let resp = ui.add(
+                Slider::new(
+                    &mut self.state.config.backend.obs.replay_buffer_seconds,
+                    MIN_REPLAY_BUFFER_SECONDS..=MAX_REPLAY_BUFFER_SECONDS,
+                )
+                .step_by(15.0)
+                .custom_formatter(|v, _| format_replay_duration(v.round() as u32)),
+            );
+            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                config_changed = true;
+            }
         });
 
         ui.add_space(4.0);
@@ -739,7 +755,7 @@ impl FlareDashboardApp {
         if setting_toggle_row(
             ui,
             "Match display HDR mode",
-            "Match the OBS color format to your display when the engine starts.",
+            "Restart Flare-managed OBS when Windows HDR changes. This clears replay history and waits for recordings to finish.",
             &mut self.state.config.backend.obs.auto_match_display_hdr,
         ) {
             config_changed = true;

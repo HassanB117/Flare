@@ -43,7 +43,7 @@ pub struct ObsBackend {
     events_tx: broadcast::Sender<BackendEvent>,
     status: Arc<RwLock<BackendStatus>>,
     intentional_stop: Arc<AtomicBool>,
-    launched_with_hdr: Option<bool>,
+    video_hdr: Option<bool>,
     applied_video: Option<VideoSettings>,
 }
 
@@ -60,7 +60,7 @@ impl ObsBackend {
             events_tx,
             status: Arc::new(RwLock::new(BackendStatus::Disconnected)),
             intentional_stop: Arc::new(AtomicBool::new(false)),
-            launched_with_hdr: None,
+            video_hdr: None,
         }
     }
 
@@ -109,14 +109,8 @@ impl ObsBackend {
 
         if self.config.auto_match_display_hdr {
             let display = query_primary_display_summary();
-            match sync_flare_profile_color_mode(&self.config.profile, display.hdr_enabled) {
-                Ok(_) => {
-                    self.launched_with_hdr = Some(display.hdr_enabled);
-                }
-                Err(err) => {
-                    warn!(error = %err, "Failed to sync FlareCapture HDR/SDR profile before launch");
-                }
-            }
+            sync_flare_profile_color_mode(&self.config.profile, display.hdr_enabled)
+                .map_err(communication)?;
         }
 
         if let Some(ref out_dir) = self.output_dir
@@ -372,7 +366,7 @@ async fn apply_live_video(
     Ok(VideoUpdate::Current)
 }
 
-async fn restart_active_replay(client: &Client) -> Result<(), BackendError> {
+async fn pause_replay(client: &Client) -> Result<(), BackendError> {
     client.replay_buffer().stop().await.map_err(communication)?;
     // Wait for OBS to finish stopping the replay buffer (draining thousands of frames
     // can take >1s), then pause briefly so OBS finishes tearing down the output before
@@ -390,6 +384,19 @@ async fn restart_active_replay(client: &Client) -> Result<(), BackendError> {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
 
+    if client
+        .replay_buffer()
+        .status()
+        .await
+        .map_err(communication)?
+    {
+        return Err(communication("OBS replay buffer did not pause"));
+    }
+    Ok(())
+}
+
+async fn restart_active_replay(client: &Client) -> Result<(), BackendError> {
+    pause_replay(client).await?;
     // Retry StartReplayBuffer and verify OBS actually entered the active state
     // (OBS can silently drop a StartReplayBuffer sent right on the Stopping edge).
     let mut restarted = false;
@@ -424,6 +431,53 @@ fn is_non_transient_ws_error(err: &obws::error::Error) -> bool {
         || msg.contains("authentication")
         || msg.contains("unsupported")
         || msg.contains("version")
+}
+
+async fn check_idle_profile(client: &Client) -> Result<(), BackendError> {
+    if client.profiles().current().await.map_err(communication)? != "FlareCapture"
+        || client
+            .scene_collections()
+            .current()
+            .await
+            .map_err(communication)?
+            != "FlareCapture"
+        || client
+            .streaming()
+            .status()
+            .await
+            .map_err(communication)?
+            .active
+        || client.virtual_cam().status().await.map_err(communication)?
+        || client
+            .recording()
+            .status()
+            .await
+            .map_err(communication)?
+            .active
+    {
+        return Err(communication(
+            "OBS has another active output or profile. Color switch deferred.",
+        ));
+    }
+    Ok(())
+}
+
+fn color_mode(format: &str, space: &str) -> Option<bool> {
+    match (format, space) {
+        ("P010", "2100PQ") => Some(true),
+        ("NV12", "709") => Some(false),
+        _ => None,
+    }
+}
+
+async fn profile_hdr(client: &Client) -> Option<bool> {
+    let profiles = client.profiles();
+    let format = profiles.parameter("Video", "ColorFormat").await.ok()?;
+    let space = profiles.parameter("Video", "ColorSpace").await.ok()?;
+    color_mode(
+        &format.value.or(format.default_value)?,
+        &space.value.or(space.default_value)?,
+    )
 }
 
 #[async_trait]
@@ -508,8 +562,12 @@ impl CaptureBackend for ObsBackend {
 
         let client = Arc::new(client);
 
+        // An attached instance may have started before Windows changed color mode.
+        self.video_hdr = profile_hdr(&client).await;
+        info!(hdr = ?self.video_hdr, "Connected OBS video color mode");
+
         // Configure the mix before the very first replay frame.
-        if super::obs_setup::uses_flare_audio(&self.config) {
+        if super::obs_setup::uses_local_flare_profile(&self.config) {
             match obs_audio::configure(&client).await {
                 Ok(()) => {
                     info!("OBS is excluding Flare notification audio");
@@ -556,7 +614,7 @@ impl CaptureBackend for ObsBackend {
 
     async fn stop(&mut self) -> Result<Option<PathBuf>, BackendError> {
         self.intentional_stop.store(true, Ordering::SeqCst);
-        self.launched_with_hdr = None;
+        self.video_hdr = None;
         let mut stopped_recording_path = None;
         if let Some(client) = self.client.write().await.take() {
             if let Ok(rec) = client.recording().status().await
@@ -742,27 +800,94 @@ impl CaptureBackend for ObsBackend {
         Ok(target_path.to_path_buf())
     }
 
-    fn display_color_mismatch_hint(&self, display_hdr: bool) -> Option<String> {
-        if !self.config.auto_match_display_hdr {
-            return None;
+    fn video_hdr(&self) -> Option<bool> {
+        self.video_hdr
+    }
+
+    async fn match_display_color(&mut self, hdr: bool) -> Result<(), BackendError> {
+        if !self.config.auto_match_display_hdr || self.video_hdr == Some(hdr) {
+            return Ok(());
         }
-        let obs_hdr = self.launched_with_hdr?;
-        if obs_hdr == display_hdr {
-            return None;
+        if !self.config.auto_launch
+            || !self.config.stop_obs_on_exit
+            || !super::obs_setup::uses_local_flare_profile(&self.config)
+            || !matches!(self.obs_child.as_mut().map(Child::try_wait), Some(Ok(None)))
+        {
+            return Err(communication(
+                "Restart the external OBS instance with the matching video color mode.",
+            ));
         }
-        if display_hdr {
-            Some(
-                "Windows HDR turned ON while OBS is running in SDR (Rec. 709). \
-                 Restart Flare or cycle Standby to switch OBS to 10-bit Rec. 2100 PQ."
-                    .to_string(),
-            )
-        } else {
-            Some(
-                "Windows HDR turned OFF while OBS is running in HDR (Rec. 2100 PQ). \
-                 Restart Flare or cycle Standby to switch OBS to SDR (Rec. 709)."
-                    .to_string(),
-            )
+        let client = self.require_client().await?;
+        check_idle_profile(&client).await?;
+        if profile_hdr(&client).await != Some(!hdr)
+            || query_primary_display_summary().hdr_enabled != hdr
+        {
+            return Err(communication(
+                "Display or OBS color mode changed during the switch.",
+            ));
         }
+        let replay = client
+            .replay_buffer()
+            .status()
+            .await
+            .map_err(communication)?;
+        if replay && let Err(err) = pause_replay(&client).await {
+            if matches!(client.replay_buffer().status().await, Ok(false)) {
+                let _ = client.replay_buffer().start().await;
+            }
+            return Err(err);
+        }
+        // A recording may have started outside Flare while the buffer drained.
+        // Do not use stop(), which finalizes active recordings on application exit.
+        if let Err(err) = check_idle_profile(&client).await {
+            if replay {
+                let _ = client.replay_buffer().start().await;
+            }
+            return Err(err);
+        }
+        self.intentional_stop.store(true, Ordering::SeqCst);
+        let child = self.obs_child.as_mut().ok_or(BackendError::NotConnected)?;
+        graceful_shutdown_obs_child(child).await;
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            self.intentional_stop.store(false, Ordering::SeqCst);
+            if replay {
+                let _ = client.replay_buffer().start().await;
+            }
+            return Err(communication(
+                "OBS did not exit cleanly. Color mode unchanged.",
+            ));
+        }
+        self.obs_child = None;
+        if let Some(task) = self.event_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        *self.client.write().await = None;
+        self.video_hdr = None;
+        let auto = self.config.auto_start_replay_buffer;
+        self.config.auto_start_replay_buffer = replay;
+        let result = self.start().await;
+        self.config.auto_start_replay_buffer = auto;
+        result?;
+        if self.video_hdr != Some(hdr) {
+            return Err(communication(
+                "OBS did not confirm the requested color mode.",
+            ));
+        }
+        if replay
+            && !self
+                .require_client()
+                .await?
+                .replay_buffer()
+                .status()
+                .await
+                .map_err(communication)?
+        {
+            return Err(communication(
+                "Color mode changed but replay could not resume.",
+            ));
+        }
+        Ok(())
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent> {
@@ -800,6 +925,37 @@ unsafe extern "system" fn request_obs_close(hwnd: HWND, lparam: LPARAM) -> BOOL 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "read-only check against an idle local FlareCapture OBS session"]
+    async fn live_obs_color_status() {
+        let cfg = Config::load_or_create().unwrap().backend.obs;
+        assert!(super::super::obs_setup::uses_local_flare_profile(&cfg));
+        let backend = ObsBackend::new(cfg);
+        let client = backend.connect_ws().await.unwrap();
+        let hdr = profile_hdr(&client).await.expect("known OBS color mode");
+        println!("OBS HDR: {hdr}");
+        check_idle_profile(&client).await.unwrap();
+    }
+
+    #[test]
+    fn video_color_requires_matching_depth_and_transfer() {
+        assert_eq!(color_mode("P010", "2100PQ"), Some(true));
+        assert_eq!(color_mode("NV12", "709"), Some(false));
+        assert_eq!(color_mode("NV12", "2100PQ"), None);
+        assert_eq!(color_mode("P010", "709"), None);
+    }
+
+    #[tokio::test]
+    async fn color_match_leaves_unmanaged_obs_alone() {
+        let mut backend = ObsBackend::new(ObsConfig::default());
+        backend.video_hdr = Some(false);
+        backend.match_display_color(false).await.unwrap();
+        assert!(backend.match_display_color(true).await.is_err());
+        backend.config.auto_match_display_hdr = false;
+        backend.match_display_color(true).await.unwrap();
+        assert_eq!(backend.video_hdr(), Some(false));
+    }
 
     #[tokio::test]
     async fn standby_queues_latest_video_settings_and_cancels_if_reverted() {

@@ -13,14 +13,11 @@ pub async fn capture_saved(
     game: &str,
     path: &std::path::Path,
 ) {
-    sound::play(
-        cfg,
-        match &kind {
-            CaptureKind::Screenshot { .. } => SoundCue::Screenshot,
-            CaptureKind::Replay => SoundCue::Replay,
-            CaptureKind::Recording => SoundCue::Stop,
-        },
-    );
+    match &kind {
+        CaptureKind::Screenshot { .. } => {} // Shutter played when the frame was acquired.
+        CaptureKind::Replay => sound::play(cfg, SoundCue::Replay),
+        CaptureKind::Recording => sound::play(cfg, SoundCue::Stop),
+    }
     if cfg.toast {
         let preview = Preview::new(kind, game, path).await;
         ui(UiCommand::ShowCapture(preview));

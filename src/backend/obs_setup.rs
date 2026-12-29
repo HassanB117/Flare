@@ -103,7 +103,7 @@ pub fn locate_obs_executable(configured: &Path) -> PathBuf {
     configured.to_path_buf()
 }
 
-pub(super) fn uses_flare_audio(obs_cfg: &ObsConfig) -> bool {
+pub(super) fn uses_local_flare_profile(obs_cfg: &ObsConfig) -> bool {
     obs_cfg.profile == "FlareCapture"
         && obs_cfg.collection == "FlareCapture"
         && matches!(obs_cfg.ws_host.as_str(), "127.0.0.1" | "localhost" | "::1")
@@ -143,7 +143,7 @@ pub fn check_setup_status(obs_cfg: &ObsConfig) -> Result<SetupStatus> {
     if !ws_enabled {
         missing.push("OBS WebSocket v5 enabled".to_string());
     }
-    if uses_flare_audio(obs_cfg)
+    if uses_local_flare_profile(obs_cfg)
         && !obs_audio_install::ready(&locate_obs_executable(&obs_cfg.executable_path))?
     {
         missing.push(obs_audio_install::LABEL.into());
@@ -185,7 +185,7 @@ pub fn build_setup_plan(cfg: &Config) -> Result<SetupPlan> {
     let staging_dir = cfg.output_dir.join("_staging");
     let obs_exe = locate_obs_executable(&cfg.backend.obs.executable_path);
     let install_audio_plugin =
-        uses_flare_audio(&cfg.backend.obs) && !obs_audio_install::ready(&obs_exe)?;
+        uses_local_flare_profile(&cfg.backend.obs) && !obs_audio_install::ready(&obs_exe)?;
     let audio_plugin_only = install_audio_plugin
         && matches!(check_setup_status(&cfg.backend.obs)?, SetupStatus::NeedsSetup{missing} if missing == [obs_audio_install::LABEL]);
 
@@ -764,6 +764,7 @@ pub fn choose_encoder(vendor: GpuVendor, gpu_name: &str, bitrate_kbps: u32) -> R
                         "max_bitrate": max_bitrate,
                         "keyint_sec": 2,
                         "preset": "quality",
+                        "bf": 2,
                         "profile": "main"
                     }))
                     .expect("valid json"),
@@ -870,7 +871,7 @@ pub fn choose_encoder(vendor: GpuVendor, gpu_name: &str, bitrate_kbps: u32) -> R
     }
 }
 
-/// Syncs ONLY the isolated `FlareCapture` profile's `recordEncoder.json` target video bitrate.
+/// Apply video settings on launch, including older Flare AMD AV1 profiles.
 pub fn sync_flare_profile_video_bitrate(profile_name: &str, bitrate_kbps: u32) -> Result<bool> {
     let obs_dir = obs_config_dir()?;
     let enc_path = obs_dir
@@ -878,24 +879,49 @@ pub fn sync_flare_profile_video_bitrate(profile_name: &str, bitrate_kbps: u32) -
         .join("profiles")
         .join(profile_name)
         .join("recordEncoder.json");
-    sync_encoder_file(&enc_path, bitrate_kbps)
+    let amd_av1 = profile_name == "FlareCapture"
+        && fs::read_to_string(enc_path.with_file_name("basic.ini"))
+            .is_ok_and(|ini| uses_amd_av1(&ini));
+    update_encoder_file(&enc_path, bitrate_kbps, amd_av1)
+}
+
+fn uses_amd_av1(ini: &str) -> bool {
+    let mut advanced = false;
+    for line in ini.lines().map(str::trim) {
+        if line.starts_with('[') {
+            advanced = line == "[AdvOut]";
+        } else if advanced && let Some(("RecEncoder", value)) = line.split_once('=') {
+            return value.trim() == "av1_texture_amf";
+        }
+    }
+    false
 }
 
 /// Only change rate control fields. Preserve the configured encoder's other options.
 pub(super) fn sync_encoder_file(enc_path: &Path, bitrate_kbps: u32) -> Result<bool> {
+    update_encoder_file(enc_path, bitrate_kbps, false)
+}
+
+fn update_encoder_file(enc_path: &Path, bitrate_kbps: u32, amd_av1: bool) -> Result<bool> {
     let raw = fs::read_to_string(enc_path)
         .with_context(|| format!("failed to read {}", enc_path.display()))?;
     let mut settings: serde_json::Map<String, Value> =
         serde_json::from_str(&raw).context("Invalid OBS recording encoder settings")?;
     let bitrate = bitrate_kbps.clamp(1000, 100_000);
     let peak = peak_video_kbps(bitrate);
-    if settings.get("rate_control") == Some(&json!("VBR"))
+    // OBS checks B-frame support at encoder creation. Preserve explicit user choices.
+    let add_b_frames = amd_av1 && !settings.contains_key("bf");
+    if !add_b_frames
+        && settings.get("rate_control") == Some(&json!("VBR"))
         && settings.get("bitrate") == Some(&json!(bitrate))
         && settings.get("max_bitrate") == Some(&json!(peak))
     {
         return Ok(false);
     }
 
+    if add_b_frames {
+        settings.insert("bf".into(), json!(2));
+    }
     settings.insert("rate_control".into(), json!("VBR"));
     settings.insert("bitrate".into(), json!(bitrate));
     settings.insert("max_bitrate".into(), json!(peak));
@@ -1274,6 +1300,33 @@ mod tests {
     }
 
     #[test]
+    fn existing_amd_av1_profile_gains_b_frames_without_changing_size() {
+        assert!(uses_amd_av1(
+            "[AdvOut]\nRecEncoder=av1_texture_amf\n[SimpleOutput]\nRecEncoder=x264"
+        ));
+        assert!(!uses_amd_av1(
+            "[AdvOut]\nRecEncoder=h265_texture_amf\n[SimpleOutput]\nRecEncoder=av1_texture_amf"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recordEncoder.json");
+        fs::write(
+            &path,
+            r#"{"rate_control":"VBR","bitrate":9808,"max_bitrate":14712}"#,
+        )
+        .unwrap();
+        assert!(!update_encoder_file(&path, 9808, false).unwrap());
+        assert!(update_encoder_file(&path, 9808, true).unwrap());
+        let updated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(updated["bf"], 2);
+        assert_eq!(updated["bitrate"], 9808);
+        assert_eq!(updated["max_bitrate"], 14712);
+        fs::write(&path, r#"{"bf":0}"#).unwrap();
+        update_encoder_file(&path, 9808, true).unwrap();
+        let custom: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(custom["bf"], 0);
+    }
+
+    #[test]
     fn picks_amd_av1_for_rx_9060_xt() {
         for (mb, target, peak) in [(75, 9808, 14712), (150, 19808, 29712), (300, 39808, 59712)] {
             let enc = choose_encoder(
@@ -1287,6 +1340,7 @@ mod tests {
             assert_eq!(json["bitrate"], target);
             assert_eq!(json["max_bitrate"], peak);
             assert_eq!(json["preset"], "quality");
+            assert_eq!(json["bf"], 2);
         }
     }
 

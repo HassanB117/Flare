@@ -35,12 +35,13 @@ pub(super) fn interaction(
 
 impl FlareDashboardApp {
     pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        let compact = ui.available_width() < 760.;
         egui::Panel::top("title")
             .frame(Frame::new().fill(BG_TOPBAR))
-            .exact_size(52.)
+            .exact_size(if compact { 92. } else { 52. })
             .show(ui, |ui| {
                 let rect = ui.max_rect();
-                let y = rect.center().y;
+                let y = rect.top() + 26.;
                 let p = ui.painter().clone();
                 p.hline(
                     rect.x_range(),
@@ -70,7 +71,8 @@ impl FlareDashboardApp {
                     bold(21.),
                     TEXT_PRIMARY,
                 );
-                let mut left = x + 112.;
+                let mut left = if compact { x } else { x + 112. };
+                let tab_y = if compact { rect.bottom() - 22. } else { y };
                 for (tab, label) in [
                     (Tab::Home, "Home"),
                     (Tab::Captures, "Library"),
@@ -81,7 +83,12 @@ impl FlareDashboardApp {
                         .layout_no_wrap(label.into(), bold(15.), TEXT_PRIMARY)
                         .size()
                         .x;
-                    let r = Rect::from_min_size(pos2(left, y - 19.), vec2(w + 26., 38.));
+                    let width = if compact {
+                        (rect.width() - 40.) / 4.
+                    } else {
+                        w + 26.
+                    };
+                    let r = Rect::from_min_size(pos2(left, tab_y - 19.), vec2(width, 38.));
                     if interaction(ui, r, label, label).clicked() && self.tab != tab {
                         self.tab = tab;
                         self.recording_hotkey = None;
@@ -108,7 +115,7 @@ impl FlareDashboardApp {
                             ACCENT_FLARE,
                         );
                     }
-                    left = r.right() + 10.;
+                    left = r.right() + if compact { 0. } else { 10. };
                 }
                 for (i, (name, glyph, cmd)) in [
                     ("Close", "\u{e8bb}", ViewportCommand::Close),

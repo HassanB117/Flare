@@ -1,4 +1,4 @@
-//! Exact color-space conversions for native HDR (scRGB -> 10-bit BT.2020 PQ) and SDR (sRGB -> BT.709).
+//! Color-space conversions for native HDR (scRGB -> 10-bit BT.2020 PQ) and SDR (sRGB -> BT.709).
 //!
 //! Pure Rust, zero unsafe, and parallelized across CPU cores via `std::thread::scope`.
 
@@ -122,6 +122,37 @@ pub fn scrgb_linear_to_pq(scrgb_val: f32) -> f32 {
     (num / den).powf(M2).clamp(0.0, 1.0) as f32
 }
 
+// Use the exponent and top eight mantissa bits as a table index. This keeps
+// samples dense near black and replaces six powf calls per pixel with interpolation.
+struct PqTable(Box<[f32]>);
+
+impl PqTable {
+    const SHIFT: u32 = 23 - 8;
+
+    fn get() -> &'static Self {
+        static TABLE: OnceLock<PqTable> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let end = (125.0_f32.to_bits() >> Self::SHIFT) + 1;
+            Self(
+                (0..=end)
+                    .map(|i| scrgb_linear_to_pq(f32::from_bits(i << Self::SHIFT)))
+                    .collect(),
+            )
+        })
+    }
+
+    // The BT.2020 matrix already clamps each channel to 0..=125 scRGB.
+    #[inline]
+    fn sample(&self, linear: f32) -> f32 {
+        let bits = linear.to_bits() & 0x7fff_ffff; // include negative zero
+        let index = (bits >> Self::SHIFT) as usize;
+        let scale = 1 << Self::SHIFT;
+        let fraction = (bits & (scale - 1)) as f32 / scale as f32;
+        let base = self.0[index];
+        base + fraction * (self.0[index + 1] - base)
+    }
+}
+
 /// Converts normalized BT.2020 PQ RGB `[0.0, 1.0]` to full-range 10-bit BT.2020 NCL YCbCr (`0..=1023`).
 #[inline]
 pub fn bt2020_rgb_to_ycbcr_10bit_full(r: f32, g: f32, b: f32) -> (u16, u16, u16) {
@@ -177,6 +208,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
 ) -> YuvPlanar10 {
     assert_eq!(rgba16f.len(), width * height * 4);
     let lut = f16_lut();
+    let pq = PqTable::get();
 
     let (chroma_width, chroma_height) = match subsampling {
         ChromaSubsampling::Cs420 => (width.div_ceil(2), height.div_ceil(2)),
@@ -187,10 +219,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
     let mut cb_plane = vec![512u16; chroma_width * chroma_height];
     let mut cr_plane = vec![512u16; chroma_width * chroma_height];
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16);
+    let workers = super::screenshot_workers();
 
     let (max_nits, sum_nits): (f32, f64) = match subsampling {
         ChromaSubsampling::Cs444 => {
@@ -232,9 +261,9 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                 + 0.6780 * lin[1] as f64
                                 + 0.0593 * lin[2] as f64)
                                 * 80.0;
-                            let pr = scrgb_linear_to_pq(lin[0]);
-                            let pg = scrgb_linear_to_pq(lin[1]);
-                            let pb = scrgb_linear_to_pq(lin[2]);
+                            let pr = pq.sample(lin[0]);
+                            let pg = pq.sample(lin[1]);
+                            let pb = pq.sample(lin[2]);
                             let (y, cb, cr) = bt2020_rgb_to_ycbcr_10bit_full(pr, pg, pb);
                             y_chunk[idx] = y;
                             cb_chunk[idx] = cb;
@@ -304,9 +333,9 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                         + 0.0593 * lin[2] as f64)
                                         * 80.0;
                                 }
-                                let pr = scrgb_linear_to_pq(lin[0]);
-                                let pg = scrgb_linear_to_pq(lin[1]);
-                                let pb = scrgb_linear_to_pq(lin[2]);
+                                let pr = pq.sample(lin[0]);
+                                let pg = pq.sample(lin[1]);
+                                let pb = pq.sample(lin[2]);
                                 bt2020_rgb_to_ycbcr_10bit_full(pr, pg, pb)
                             };
 
@@ -423,10 +452,7 @@ pub fn convert_bgra8_srgb_to_bt709_8bit(
     let mut cb_plane = vec![128u8; chroma_width * chroma_height];
     let mut cr_plane = vec![128u8; chroma_width * chroma_height];
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16);
+    let workers = super::screenshot_workers();
 
     match subsampling {
         ChromaSubsampling::Cs444 => {
@@ -617,6 +643,18 @@ mod tests {
         assert!((scrgb_linear_to_pq(12.5) - 0.75183).abs() < 1e-4);
         // 10000 nits (scRGB 125.0) -> 1.0
         assert!((scrgb_linear_to_pq(125.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pq_interpolation_tracks_reference_across_hdr_range() {
+        let table = PqTable::get();
+        assert_eq!(table.sample(-0.0), 0.0);
+        assert_eq!(table.sample(125.0), 1.0);
+        for bits in (0..125.0_f32.to_bits()).step_by(4093) {
+            let value = f32::from_bits(bits);
+            let error = (table.sample(value) - scrgb_linear_to_pq(value)).abs();
+            assert!(error * 1023.0 < 0.001, "scRGB {value}, error {error}");
+        }
     }
 
     #[test]

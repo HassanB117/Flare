@@ -5,7 +5,7 @@
 //! copies it into a CPU staging buffer, and tears down all GPU/WGC resources immediately.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows::Foundation::{IClosable, TypedEventHandler};
@@ -97,6 +97,7 @@ fn capture_monitor_frame_on_mta_thread(
     hdr: bool,
     capture_cursor: bool,
 ) -> Result<CapturedFrame> {
+    let started = Instant::now();
     let _winrt = WinRtGuard::init_mta();
 
     let (d3d_device, d3d_context) = create_d3d11_device()?;
@@ -147,7 +148,8 @@ fn capture_monitor_frame_on_mta_thread(
         .StartCapture()
         .context("failed to start Windows Graphics Capture session")?;
 
-    let result = (|| -> Result<CapturedFrame> {
+    let session_started = Instant::now();
+    let result = (|| -> Result<(CapturedFrame, Instant)> {
         rx.recv_timeout(CAPTURE_TIMEOUT)
             .context("timed out waiting for Windows Graphics Capture frame")?;
 
@@ -155,11 +157,12 @@ fn capture_monitor_frame_on_mta_thread(
             .TryGetNextFrame()
             .context("failed to dequeue captured frame from WGC pool")?;
 
+        let received = Instant::now();
         let capture_result = read_frame_to_cpu(&d3d_device, &d3d_context, &frame, hdr);
         if let Ok(closable) = frame.cast::<IClosable>() {
             let _ = closable.Close();
         }
-        capture_result
+        capture_result.map(|pixels| (pixels, received))
     })();
 
     // Always clean up WGC resources deterministically so idle overhead stays 0%
@@ -171,7 +174,16 @@ fn capture_monitor_frame_on_mta_thread(
         let _ = closable.Close();
     }
 
-    result
+    let (pixels, received) = result?;
+    if started.elapsed() >= Duration::from_millis(250) {
+        tracing::info!(
+            setup_ms = session_started.duration_since(started).as_millis(),
+            frame_wait_ms = received.duration_since(session_started).as_millis(),
+            readback_and_close_ms = received.elapsed().as_millis(),
+            "Slow Windows Graphics Capture"
+        );
+    }
+    Ok(pixels)
 }
 
 fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {

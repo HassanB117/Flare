@@ -29,6 +29,14 @@ use crate::backend::native_still::display::query_target_monitor;
 use crate::backend::native_still::encode::{encode_hdr, encode_sdr};
 use crate::config::ScreenshotConfig;
 
+// Leave headroom for the game and OBS, including on codec retries.
+fn screenshot_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .div_ceil(2)
+        .min(8)
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeStillResult {
     pub path: PathBuf,
@@ -50,7 +58,7 @@ pub fn current_foreground_hwnd() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
-/// Stage 1 (~15–40 ms): queries the monitor's HDR state and grabs a single WGC frame to CPU RAM,
+/// Stage 1: queries the monitor HDR state and grabs a single WGC frame to CPU RAM,
 /// then immediately releases all D3D11 and WGC resources (0% idle overhead).
 pub fn capture_native_frame(
     foreground_hwnd: isize,

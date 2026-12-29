@@ -94,11 +94,10 @@ pub trait CaptureBackend: Send + Sync {
 
     async fn take_screenshot(&mut self, target_path: &Path) -> Result<PathBuf, BackendError>;
 
-    /// Optional advisory message if the live display HDR/SDR state differs from the running
-    /// capture backend's active color space.
-    fn display_color_mismatch_hint(&self, _display_hdr: bool) -> Option<String> {
-        None
-    }
+    fn video_hdr(&self) -> Option<bool>;
+
+    /// Reopen only an idle, Flare-owned engine. Never stop an active recording.
+    async fn match_display_color(&mut self, hdr: bool) -> Result<(), BackendError>;
 
     fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent>;
 }

@@ -207,7 +207,7 @@ pub struct ObsConfig {
     /// VBR video target excluding audio. Existing custom bitrates remain valid.
     pub video_bitrate_kbps: u32,
     /// Automatically sync the isolated `FlareCapture` OBS profile between HDR (`P010` / `2100PQ`)
-    /// and SDR (`NV12` / `709`) to match Windows' active display mode before launching OBS.
+    /// and SDR (`NV12` / `709`) at launch and after a Windows HDR change once recording and replay saves finish.
     pub auto_match_display_hdr: bool,
     /// Automatically reconnect with exponential backoff if OBS WebSocket drops unexpectedly.
     pub auto_reconnect: bool,

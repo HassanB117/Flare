@@ -100,6 +100,8 @@ pub struct CoreController {
     share_long_press_fired: bool,
     xbox_share_status: XboxShareRuntimeStatus,
     last_display: DisplayColorSummary,
+    color_deadline: Option<Instant>,
+    screenshot_slots: Arc<Semaphore>,
     screenshot_encode_sem: Arc<Semaphore>,
 }
 
@@ -136,7 +138,9 @@ impl CoreController {
             share_long_press_fired: false,
             xbox_share_status,
             last_display,
-            screenshot_encode_sem: Arc::new(Semaphore::new(2)),
+            color_deadline: None,
+            screenshot_slots: Arc::new(Semaphore::new(2)),
+            screenshot_encode_sem: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -160,6 +164,7 @@ impl CoreController {
                 .as_ref()
                 .map(|(_, time)| time.timestamp()),
             video_update: self.video_update.clone(),
+            video_hdr: self.backend.video_hdr(),
             display: self.last_display.clone(),
             config: self.config.clone(),
             autostart_enabled: autostart::is_enabled(),
@@ -276,6 +281,12 @@ impl CoreController {
                     None => std::future::pending().await,
                 }
             };
+            let color_sleep = async {
+                match self.color_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
             let share_hold_sleep = async {
                 match self.share_hold_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -306,6 +317,10 @@ impl CoreController {
                 }
                 _ = standby_sleep => {
                     self.enter_standby_if_idle().await;
+                }
+                _ = color_sleep => {
+                    self.color_deadline = None;
+                    self.sync_display_color().await;
                 }
                 _ = share_hold_sleep => {
                     self.handle_xbox_share_long_press().await;
@@ -484,6 +499,49 @@ impl CoreController {
         }
     }
 
+    async fn sync_display_color(&mut self) {
+        let summary = query_primary_display_summary();
+        let hdr = summary.hdr_enabled;
+        if summary != self.last_display {
+            info!(
+                width = summary.width,
+                height = summary.height,
+                hdr,
+                "Display configuration changed"
+            );
+            self.last_display = summary;
+            self.push_dashboard_snapshot();
+        }
+        if self.in_standby
+            || !self.config.backend.obs.auto_match_display_hdr
+            || self.backend.video_hdr() != Some(!hdr)
+        {
+            return;
+        }
+        if !can_switch_color(
+            &self.last_status,
+            self.active_recording.is_some(),
+            self.pending_replays.len(),
+        ) {
+            info!("Deferring OBS color switch until capture finishes");
+            return;
+        }
+        let mode = if hdr { "10-bit HDR" } else { "8-bit SDR" };
+        info!(mode, "Matching OBS video to display");
+        match self.backend.match_display_color(hdr).await {
+            Ok(()) => self.notify(
+                "Flare — Video color updated",
+                &format!("Switched to {mode}. Replay history reset."),
+                CueKind::Status,
+            ),
+            Err(err) => {
+                warn!(error = %err, "Could not match OBS color mode");
+                self.notify("Flare — Video color", &err.to_string(), CueKind::Error);
+            }
+        }
+        self.push_dashboard_snapshot();
+    }
+
     async fn apply_video_settings(&mut self) {
         self.video_update = match self.backend.apply_video_settings().await {
             Ok(state) => state,
@@ -502,6 +560,9 @@ impl CoreController {
     async fn sync_backend_config(&mut self, new_cfg: &Config) {
         let old = &self.config.backend.obs;
         let new = &new_cfg.backend.obs;
+        if old.auto_match_display_hdr != new.auto_match_display_hdr && new.auto_match_display_hdr {
+            self.color_deadline = Some(Instant::now());
+        }
         let duration_changed = old.replay_buffer_seconds != new.replay_buffer_seconds;
         let bitrate_changed = old.video_bitrate_kbps != new.video_bitrate_kbps;
         self.backend.sync_config(new_cfg).await;
@@ -820,26 +881,8 @@ impl CoreController {
                 }
             }
             FlareAction::DisplayConfigChanged => {
-                let summary = query_primary_display_summary();
-                let hdr_changed = summary.hdr_enabled != self.last_display.hdr_enabled;
-                if summary != self.last_display {
-                    info!(
-                        width = summary.width,
-                        height = summary.height,
-                        hdr = summary.hdr_enabled,
-                        "Display configuration changed"
-                    );
-                    self.last_display = summary.clone();
-                    self.push_dashboard_snapshot();
-                }
-                if hdr_changed
-                    && !self.in_standby
-                    && let Some(hint) = self
-                        .backend
-                        .display_color_mismatch_hint(summary.hdr_enabled)
-                {
-                    self.notify("Flare — Display HDR Mode Changed", &hint, CueKind::Status);
-                }
+                // Windows can send several notifications while changing display modes.
+                self.color_deadline = Some(Instant::now() + Duration::from_millis(800));
             }
             FlareAction::OpenCapturesFolder => {
                 let _ = std::fs::create_dir_all(&self.config.output_dir);
@@ -912,6 +955,17 @@ impl CoreController {
     }
 
     async fn handle_take_screenshot(&mut self) {
+        // Reserve space before allocating GPU or CPU frame buffers. Allow one
+        // shot to wait behind the active encoder without capturing stale frames.
+        let Ok(slot) = self.screenshot_slots.clone().try_acquire_owned() else {
+            warn!("Screenshot skipped: both screenshot slots are occupied");
+            self.notify(
+                "Flare — Screenshot busy",
+                "Two screenshots are still saving. Try again shortly.",
+                CueKind::Error,
+            );
+            return;
+        };
         let game = detect_active_game();
         let ts = Local::now();
         let out_dir = capture_directory(&self.config, &game);
@@ -933,7 +987,7 @@ impl CoreController {
             match capture_res {
                 Ok(Ok(captured)) => {
                     let show_preview = self.config.notifications.toast;
-                    self.queue_screenshot(game, move |config| {
+                    self.queue_screenshot(slot, game, move |config| {
                         let preview = show_preview.then(|| Thumbnail::from_frame(&captured.frame));
                         let saved = encode_and_save_avif(captured, reserved.path(), config)?;
                         Ok((saved, preview))
@@ -980,7 +1034,7 @@ impl CoreController {
             Ok(_) => {
                 let png = reserve_capture_path(&out_dir, ts, "png");
                 let avif = reserve_capture_path(&out_dir, ts, "avif");
-                self.queue_screenshot(game, move |config| {
+                self.queue_screenshot(slot, game, move |config| {
                     let result =
                         finalize_backend_png(staged.path(), png.path(), avif.path(), config);
                     if let Err(err) = std::fs::remove_file(staged.path())
@@ -1005,6 +1059,7 @@ impl CoreController {
 
     fn queue_screenshot(
         &self,
+        slot: tokio::sync::OwnedSemaphorePermit,
         game: String,
         save: impl FnOnce(&ScreenshotConfig) -> anyhow::Result<(NativeStillResult, Option<Thumbnail>)>
         + Send
@@ -1013,16 +1068,20 @@ impl CoreController {
         let config = self.config.screenshots.clone();
         let notifications = self.config.notifications.clone();
         let ui = self.ui_tx.clone();
+        // The shutter confirms the frame is in hand. Only the preview confirms a saved file.
+        crate::ui::sound::play(&notifications, crate::config::SoundCue::Screenshot);
         let sem = self.screenshot_encode_sem.clone();
         tokio::spawn(async move {
             let Ok(permit) = sem.acquire_owned().await else {
                 return;
             };
-            let result = tokio::task::spawn_blocking(move || save(&config))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result);
-            drop(permit);
+            let result = tokio::task::spawn_blocking(move || {
+                let _guards = (slot, permit);
+                save(&config)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
             match result {
                 Ok((res, preview)) => {
                     let kind = CaptureKind::Screenshot {
@@ -1075,6 +1134,21 @@ impl CoreController {
                     }
                 }
                 info!(status = ?status, "Capture backend status changed");
+                if matches!(
+                    self.last_status,
+                    BackendStatus::Ready {
+                        recording_active: true,
+                        ..
+                    }
+                ) && matches!(
+                    status,
+                    BackendStatus::Ready {
+                        recording_active: false,
+                        ..
+                    }
+                ) {
+                    self.color_deadline = Some(Instant::now() + Duration::from_millis(800));
+                }
                 self.set_ui_status(status);
             }
             BackendEvent::ConnectionLost => {
@@ -1096,6 +1170,11 @@ impl CoreController {
                 });
             }
             BackendEvent::ReplaySaved { path } => {
+                if self.pending_replays.len() == 1
+                    && self.backend.video_hdr() == Some(!self.last_display.hdr_enabled)
+                {
+                    self.color_deadline = Some(Instant::now() + Duration::from_millis(800));
+                }
                 let ui = self.ui_tx.clone();
                 let (game, ts) = self
                     .pending_replays
@@ -1136,6 +1215,7 @@ impl CoreController {
                     return;
                 }
                 tokio::spawn(self.finish_recording(path));
+                self.color_deadline = Some(Instant::now() + Duration::from_millis(800));
             }
             BackendEvent::Error(msg) => {
                 warn!(message = %msg, "Capture backend error");
@@ -1143,6 +1223,18 @@ impl CoreController {
             }
         }
     }
+}
+
+fn can_switch_color(status: &BackendStatus, recording_started: bool, pending: usize) -> bool {
+    !recording_started
+        && pending == 0
+        && matches!(
+            status,
+            BackendStatus::Ready {
+                recording_active: false,
+                ..
+            }
+        )
 }
 
 fn open_in_shell(path: &Path) {
@@ -1167,6 +1259,28 @@ fn open_in_shell(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_switch_waits_for_recordings_and_replay_writes() {
+        for replay_active in [false, true] {
+            let ready = BackendStatus::Ready {
+                replay_active,
+                recording_active: false,
+            };
+            assert!(can_switch_color(&ready, false, 0));
+            assert!(!can_switch_color(&ready, true, 0));
+            assert!(!can_switch_color(&ready, false, 1));
+            assert!(!can_switch_color(
+                &BackendStatus::Ready {
+                    replay_active,
+                    recording_active: true
+                },
+                false,
+                0
+            ));
+        }
+        assert!(!can_switch_color(&BackendStatus::Standby, false, 0));
+    }
 
     #[test]
     fn reconnect_backoff_scales_and_caps_at_15s() {

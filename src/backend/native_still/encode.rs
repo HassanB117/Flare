@@ -205,10 +205,7 @@ pub(super) fn encode_sdr(yuv: &YuvPlanar8, cfg: &ScreenshotConfig) -> Result<Enc
 /// Encodes a 10-bit BT.2020 PQ planar YCbCr image into a complete HDR `.avif` file
 /// with explicit CICP `colr` (`nclx`) metadata (`primaries=9, transfer=16, matrix=9, full_range=true`).
 pub fn encode_hdr_bt2020_pq_avif(yuv: &YuvPlanar10, cfg: &ScreenshotConfig) -> Result<Vec<u8>> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16);
+    let threads = super::screenshot_workers();
 
     let color_desc = ColorDescription {
         color_primaries: ColorPrimaries::BT2020,
@@ -264,10 +261,7 @@ fn wrap_hdr(yuv: &YuvPlanar10, av1_obu: &[u8]) -> Result<Vec<u8>> {
 /// Encodes an 8-bit sRGB/BT.709 planar YCbCr image into a complete SDR `.avif` file
 /// with explicit CICP `colr` (`nclx`) metadata (`primaries=1, transfer=13, matrix=1, full_range=true`).
 pub fn encode_sdr_srgb_avif(yuv: &YuvPlanar8, cfg: &ScreenshotConfig) -> Result<Vec<u8>> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16);
+    let threads = super::screenshot_workers();
 
     let color_desc = ColorDescription {
         color_primaries: ColorPrimaries::BT709,

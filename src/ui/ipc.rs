@@ -31,6 +31,8 @@ pub struct DashboardSnapshot {
     pub recording_started: Option<i64>,
     #[serde(default)]
     pub video_update: VideoUpdate,
+    #[serde(default)]
+    pub video_hdr: Option<bool>,
     pub display: DisplayColorSummary,
     pub config: Config,
     pub autostart_enabled: bool,
@@ -201,6 +203,7 @@ mod tests {
             sound_available: true,
             recording_started: Some(1234),
             video_update: VideoUpdate::AfterRecording,
+            video_hdr: Some(true),
             status: BackendStatus::Ready {
                 replay_active: true,
                 recording_active: true,

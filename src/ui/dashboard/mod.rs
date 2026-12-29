@@ -70,8 +70,8 @@ pub fn run_dashboard_process() -> Result<()> {
     let viewport = ViewportBuilder::default()
         .with_title("Flare")
         .with_decorations(false)
-        .with_inner_size([1000.0, 576.0])
-        .with_min_inner_size([760.0, 480.0])
+        .with_inner_size([520.0, 860.0])
+        .with_min_inner_size([500.0, 480.0])
         .with_icon(Arc::new(icon));
 
     let native_options = eframe::NativeOptions {
@@ -119,6 +119,7 @@ impl FlareDashboardApp {
             sound_available: false,
             recording_started: None,
             video_update: VideoUpdate::Current,
+            video_hdr: None,
             status: match initial_cfg.idle_mode {
                 IdleMode::OnDemand => BackendStatus::Standby,
                 IdleMode::AlwaysReady => BackendStatus::Connecting,

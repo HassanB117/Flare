@@ -45,9 +45,15 @@ Captures go to `%USERPROFILE%\Videos\Flare` by default. Under **Settings → Gen
 
 ## Screenshots
 
+The shutter sound confirms that Flare captured a frame. The preview confirms the file was saved. Flare encodes one screenshot at a time and can hold one more frame while saving. If both slots are busy, Flare skips additional shots and reports that it is busy.
+
 Flare captures native-resolution 10-bit HDR or SDR AVIF. New configurations start at quality 100 with 4:4:4 chroma and a file size limit of 8 MB. Flare lowers the encoding quality as needed to fit the cap while keeping the original resolution and HDR metadata. Adjust the limit and quality under **Settings → Screenshots**.
 
 ## Replays and recording
+
+With **Match display HDR mode** enabled, Flare uses 10-bit Rec. 2100 PQ for HDR and 8-bit Rec. 709 for SDR. Home shows the connected OBS profile's color mode alongside the encoder. When Windows HDR changes on the primary display, Flare restarts its own OBS instance after recording and pending replay saves finish. Unsaved replay history clears. A paused buffer stays paused. Flare leaves external OBS instances, streams and virtual cameras alone.
+
+Flare requests two B-frames for AMD AV1 when supported to improve compression at the selected bitrate. Explicit B-frame settings are preserved.
 
 The replay buffer defaults to 30 seconds and can be set from 15 seconds to 15 minutes. **Always Ready** keeps the buffer running. **On-Demand** starts the capture engine when it detects a fullscreen game and puts it back into standby after idle time.
 
