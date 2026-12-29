@@ -53,17 +53,17 @@ impl Thumbnail {
                 let dest = ((y + (th - height) / 2) * tw + x + (tw - width) / 2) * 4;
                 for channel in 0..3 {
                     pixels[dest + channel] = match &frame.pixels {
-                        CapturedPixels::Bgra8Srgb(data) => {
+                        CapturedPixels::Bgr8Srgb(data) => {
                             let total: u32 = indices
                                 .iter()
-                                .map(|i| u32::from(data[i * 4 + channel]))
+                                .map(|i| u32::from(data[i * 3 + channel]))
                                 .sum();
                             ((total + 2) / 4) as u8
                         }
-                        CapturedPixels::Rgba16Float(data) => {
+                        CapturedPixels::Rgb16Float(data) => {
                             let total: f32 = indices
                                 .iter()
-                                .map(|i| f16_to_f32(data[i * 4 + 2 - channel]))
+                                .map(|i| f16_to_f32(data[i * 3 + 2 - channel]))
                                 .sum();
                             // Reinhard tone mapping and display gamma for the SDR popup only.
                             let linear = (total * 0.25).max(0.0);
@@ -549,14 +549,14 @@ mod tests {
         let sdr = Thumbnail::from_frame(&CapturedFrame {
             width: 1,
             height: 1,
-            pixels: CapturedPixels::Bgra8Srgb(vec![10, 30, 50, 255]),
+            pixels: CapturedPixels::Bgr8Srgb(vec![10, 30, 50]),
         });
         assert_eq!(&sdr.0[center..center + 4], &[10, 30, 50, 255]);
         assert_eq!(&sdr.0[..3], &[0; 3]);
         let hdr = Thumbnail::from_frame(&CapturedFrame {
             width: 1,
             height: 1,
-            pixels: CapturedPixels::Rgba16Float(vec![0x3c00, 0, 0, 0x3c00]),
+            pixels: CapturedPixels::Rgb16Float(vec![0x3c00, 0, 0]),
         });
         assert_eq!(&hdr.0[center..center + 2], &[0, 0]);
         assert!(hdr.0[center + 2] > 0);
@@ -569,7 +569,7 @@ mod tests {
         use std::time::Instant;
 
         let (width, height) = (2560, 1440);
-        let mut samples = Vec::with_capacity((width * height * 4) as usize);
+        let mut samples = Vec::with_capacity((width * height * 3) as usize);
         let mut seed = 42u32;
         for y in 0..height {
             for x in 0..width {
@@ -578,12 +578,7 @@ mod tests {
                 seed ^= seed << 5;
                 let [r, g, b, _] = seed.to_le_bytes();
                 let base = 0x3000 + ((x + y) % 4096) as u16;
-                samples.extend_from_slice(&[
-                    base + r as u16,
-                    base + g as u16,
-                    base + b as u16,
-                    0x3c00,
-                ]);
+                samples.extend_from_slice(&[base + r as u16, base + g as u16, base + b as u16]);
             }
         }
         let capture = PreparedNativeCapture {
@@ -591,7 +586,7 @@ mod tests {
             frame: CapturedFrame {
                 width,
                 height,
-                pixels: CapturedPixels::Rgba16Float(samples),
+                pixels: CapturedPixels::Rgb16Float(samples),
             },
             capture_ms: 0,
         };

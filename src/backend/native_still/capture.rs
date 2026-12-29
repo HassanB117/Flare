@@ -1,10 +1,10 @@
-//! Single-frame Windows Graphics Capture (WGC) grabber with zero idle overhead.
+//! Single-frame Windows Graphics Capture (WGC) grabber with a short-lived D3D11 device.
 //!
-//! Creates a temporary D3D11 device, captures one `R16G16B16A16_FLOAT` (HDR) or
+//! Captures one `R16G16B16A16_FLOAT` (HDR) or
 //! `B8G8R8A8_UNORM` (SDR) monitor frame via `Direct3D11CaptureFramePool::CreateFreeThreaded`,
-//! copies it into a CPU staging buffer, and tears down all GPU/WGC resources immediately.
+//! drops unused alpha during readback and immediately closes the capture session.
 
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -35,10 +35,10 @@ use windows::core::Interface;
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(2500);
 
 pub enum CapturedPixels {
-    /// Tightly packed IEEE 754 binary16 RGBA (`4 * u16` per pixel) in DWM scRGB linear space.
-    Rgba16Float(Vec<u16>),
-    /// Tightly packed 8-bit sRGB BGRA (`4 * u8` per pixel).
-    Bgra8Srgb(Vec<u8>),
+    /// Tightly packed IEEE 754 binary16 RGB (`3 * u16` per pixel) in DWM scRGB linear space.
+    Rgb16Float(Vec<u16>),
+    /// Tightly packed 8-bit sRGB BGR (`3 * u8` per pixel).
+    Bgr8Srgb(Vec<u8>),
 }
 
 pub struct CapturedFrame {
@@ -68,40 +68,121 @@ impl Drop for WinRtGuard {
     }
 }
 
-/// Captures a single frame from `hmonitor` using Windows Graphics Capture.
-///
-/// Spawns a dedicated fresh OS thread so WinRT MTA initialization (`RO_INIT_MULTITHREADED`)
-/// never collides with STA threads in Tokio's blocking pool (e.g. after toast/shell calls).
+const DEVICE_IDLE: Duration = Duration::from_secs(10);
+
+struct Request {
+    monitor: isize,
+    hdr: bool,
+    capture_cursor: bool,
+    reply: mpsc::SyncSender<Result<CapturedFrame>>,
+}
+
+struct Device {
+    d3d: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt: IDirect3DDevice,
+}
+
+impl Device {
+    fn new() -> Result<Self> {
+        let (d3d, context) = create_d3d11_device()?;
+        let winrt = create_winrt_d3d_device(&d3d)?;
+        Ok(Self {
+            d3d,
+            context,
+            winrt,
+        })
+    }
+}
+
+/// Keep WinRT objects on one MTA thread. A zero-capacity channel means a
+/// successful send has a receiver even when racing the idle timeout.
 pub fn capture_monitor_frame(
     hmonitor: HMONITOR,
     hdr: bool,
     capture_cursor: bool,
 ) -> Result<CapturedFrame> {
-    let raw_hmonitor = hmonitor.0 as isize;
-    let handle = std::thread::Builder::new()
+    static WORKER: Mutex<Option<mpsc::SyncSender<Request>>> = Mutex::new(None);
+    let (reply, result) = mpsc::sync_channel(1);
+    let mut request = Request {
+        monitor: hmonitor.0 as isize,
+        hdr,
+        capture_cursor,
+        reply,
+    };
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sender) = worker.as_ref() {
+        match sender.send(request) {
+            Ok(()) => {
+                drop(worker);
+                return result.recv().context("WGC capture thread stopped")?;
+            }
+            Err(err) => request = err.0,
+        }
+    }
+    let (sender, receiver) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
         .name("flare-wgc-capture".to_string())
-        .spawn(move || {
-            let mon = HMONITOR(raw_hmonitor as *mut core::ffi::c_void);
-            capture_monitor_frame_on_mta_thread(mon, hdr, capture_cursor)
-        })
+        .spawn(move || capture_loop(request, receiver))
         .context("failed to spawn dedicated WGC capture thread")?;
+    *worker = Some(sender);
+    drop(worker);
+    result.recv().context("WGC capture thread stopped")?
+}
 
-    match handle.join() {
-        Ok(res) => res,
-        Err(_) => bail!("WGC capture thread panicked"),
+fn capture_loop(mut request: Request, receiver: mpsc::Receiver<Request>) {
+    let _winrt = WinRtGuard::init_mta();
+    let mut cached = None;
+    loop {
+        let started = Instant::now();
+        let key = (request.monitor, request.hdr);
+        let warm = cached.is_some();
+        let device = match cached.take() {
+            Some(device) => device,
+            None => match Device::new() {
+                Ok(device) => device,
+                Err(err) => {
+                    let _ = request.reply.send(Err(err));
+                    return;
+                }
+            },
+        };
+        let monitor = HMONITOR(request.monitor as *mut core::ffi::c_void);
+        let result = capture_once(
+            &device,
+            monitor,
+            request.hdr,
+            request.capture_cursor,
+            started,
+        );
+        tracing::debug!(
+            warm,
+            elapsed_ms = started.elapsed().as_millis(),
+            "WGC capture"
+        );
+        let success = result.is_ok();
+        let _ = request.reply.send(result);
+        if !success {
+            return;
+        }
+        let Ok(next) = receiver.recv_timeout(DEVICE_IDLE) else {
+            return;
+        };
+        if key == (next.monitor, next.hdr) && unsafe { device.d3d.GetDeviceRemovedReason() }.is_ok()
+        {
+            cached = Some(device);
+        }
+        request = next;
     }
 }
 
-fn capture_monitor_frame_on_mta_thread(
+fn capture_once(
+    device: &Device,
     hmonitor: HMONITOR,
     hdr: bool,
     capture_cursor: bool,
+    started: Instant,
 ) -> Result<CapturedFrame> {
-    let started = Instant::now();
-    let _winrt = WinRtGuard::init_mta();
-
-    let (d3d_device, d3d_context) = create_d3d11_device()?;
-    let winrt_device = create_winrt_d3d_device(&d3d_device)?;
     let item = create_capture_item_for_monitor(hmonitor)?;
 
     let size = item
@@ -122,7 +203,7 @@ fn capture_monitor_frame_on_mta_thread(
     };
 
     let frame_pool =
-        Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, pixel_format, 1, size)
+        Direct3D11CaptureFramePool::CreateFreeThreaded(&device.winrt, pixel_format, 1, size)
             .context("failed to create WGC free-threaded frame pool")?;
 
     let session = frame_pool
@@ -158,7 +239,7 @@ fn capture_monitor_frame_on_mta_thread(
             .context("failed to dequeue captured frame from WGC pool")?;
 
         let received = Instant::now();
-        let capture_result = read_frame_to_cpu(&d3d_device, &d3d_context, &frame, hdr);
+        let capture_result = read_frame_to_cpu(&device.d3d, &device.context, &frame, hdr);
         if let Ok(closable) = frame.cast::<IClosable>() {
             let _ = closable.Close();
         }
@@ -324,44 +405,77 @@ fn read_frame_to_cpu(
         bail!("D3D11 Map returned null data pointer");
     }
 
-    let row_pitch = mapped.RowPitch as usize;
-    let src_ptr = mapped.pData as *const u8;
-
-    let pixels = if hdr {
-        let row_bytes = (width as usize) * 8; // 4 x u16 per pixel
-        if row_pitch < row_bytes {
-            bail!("D3D11 staging RowPitch ({row_pitch}) smaller than row size ({row_bytes})");
+    // SAFETY: the live mapping contains at least height rows of the verified
+    // format. Content dimensions are clamped to the texture dimensions above.
+    let pixels = unsafe {
+        if hdr {
+            CapturedPixels::Rgb16Float(pack_rows::<u16>(&mapped, width, height)?)
+        } else {
+            CapturedPixels::Bgr8Srgb(pack_rows::<u8>(&mapped, width, height)?)
         }
-        let mut out = vec![0u16; (width as usize) * (height as usize) * 4];
-        unsafe {
-            for y in 0..(height as usize) {
-                let src_row = src_ptr.add(y * row_pitch);
-                let dst_row = out.as_mut_ptr().add(y * (width as usize) * 4) as *mut u8;
-                std::ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
-            }
-        }
-        CapturedPixels::Rgba16Float(out)
-    } else {
-        let row_bytes = (width as usize) * 4; // 4 x u8 per pixel
-        if row_pitch < row_bytes {
-            bail!("D3D11 staging RowPitch ({row_pitch}) smaller than row size ({row_bytes})");
-        }
-        let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
-        unsafe {
-            for y in 0..(height as usize) {
-                let src_row = src_ptr.add(y * row_pitch);
-                let dst_row = out.as_mut_ptr().add(y * row_bytes);
-                std::ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
-            }
-        }
-        CapturedPixels::Bgra8Srgb(out)
     };
 
     drop(_unmap);
+    tracing::debug!(
+        frame_bytes = match &pixels {
+            CapturedPixels::Rgb16Float(data) => std::mem::size_of_val(data.as_slice()),
+            CapturedPixels::Bgr8Srgb(data) => data.len(),
+        },
+        "Packed WGC frame"
+    );
 
     Ok(CapturedFrame {
         width,
         height,
         pixels,
     })
+}
+
+/// Read only the visible portion of each mapped row. Never read pitch padding.
+/// Safety: mapped must hold height readable rows of width four-channel pixels
+/// of type T, aligned for T, and remain mapped for the duration of this call.
+unsafe fn pack_rows<T: bytemuck::Pod>(
+    mapped: &D3D11_MAPPED_SUBRESOURCE,
+    width: u32,
+    height: u32,
+) -> Result<Vec<T>> {
+    let pitch = mapped.RowPitch as usize;
+    let width = width as usize;
+    let height = height as usize;
+    if pitch < width * size_of::<[T; 4]>() || !pitch.is_multiple_of(align_of::<T>()) {
+        bail!("invalid staging row pitch {pitch} for width {width}");
+    }
+    let mut out = Vec::with_capacity(width * height);
+    let src = mapped.pData.cast::<u8>();
+    for y in 0..height {
+        let row = unsafe { std::slice::from_raw_parts(src.add(y * pitch).cast::<[T; 4]>(), width) };
+        out.extend(row.iter().map(|&[r, g, b, _]| [r, g, b]));
+    }
+    Ok(out.into_flattened())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_visible_channels_without_alpha_or_padding() {
+        fn check<T: bytemuck::Pod + From<u8> + PartialEq + std::fmt::Debug>() {
+            let mut data = [
+                1, 2, 3, 99, 4, 5, 6, 98, 77, 77, 7, 8, 9, 97, 10, 11, 12, 96,
+            ]
+            .map(T::from);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE {
+                pData: data.as_mut_ptr().cast(),
+                RowPitch: (10 * size_of::<T>()) as u32,
+                ..Default::default()
+            };
+            let packed = unsafe { pack_rows::<T>(&mapped, 2, 2) }.unwrap();
+            assert_eq!(packed, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(T::from));
+            mapped.RowPitch = (7 * size_of::<T>()) as u32;
+            assert!(unsafe { pack_rows::<T>(&mapped, 2, 2) }.is_err());
+        }
+        check::<u8>();
+        check::<u16>();
+    }
 }

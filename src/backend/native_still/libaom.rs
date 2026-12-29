@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
 use bytemuck::Pod;
@@ -119,13 +120,11 @@ impl<T: Pod> Frame<'_, T> {
             String::from_utf8_lossy(&output.stderr)
         );
         write?;
-        let mut packet = output.stdout;
-        // AVIF stores a single frame without the OBU temporal delimiter.
-        if packet.starts_with(&[0x12, 0x00]) {
-            packet.drain(..2);
-        }
-        ensure!(packet.first() == Some(&0x0a), "missing AV1 sequence header");
-        Ok(packet)
+        ensure!(
+            payload(&output.stdout).first() == Some(&0x0a),
+            "missing AV1 sequence header"
+        );
+        Ok(output.stdout)
     }
 
     /// A montage of unscaled tiles estimates the rate of a detailed full frame.
@@ -168,7 +167,7 @@ impl<T: Pod> Frame<'_, T> {
             / (self.width * self.height) as u64) as usize;
         while low < high {
             let mid = (low + high) / 2;
-            if preview.packet(exe, cfg, mid, false)?.len() < budget {
+            if payload(&preview.packet(exe, cfg, mid, false)?).len() < budget {
                 high = mid;
             } else {
                 low = mid + 1;
@@ -176,6 +175,56 @@ impl<T: Pod> Frame<'_, T> {
         }
         Ok(low)
     }
+}
+
+// Skip the temporal delimiter without shifting the entire AV1 packet.
+fn payload(packet: &[u8]) -> &[u8] {
+    packet.strip_prefix(&[0x12, 0x00]).unwrap_or(packet)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Settings {
+    width: usize,
+    height: usize,
+    hdr: bool,
+    chroma: ChromaSubsampling,
+    speed: u8,
+    first: u8,
+    limit: usize,
+}
+
+// Only retain numbers. The first full frame is always encoded at the user's
+// ceiling. Its size is a cheap check for a scene change before reusing a hint.
+#[derive(Clone, Copy)]
+struct Hint {
+    settings: Settings,
+    first_bytes: usize,
+    crf: u8,
+}
+
+impl Hint {
+    fn matches(self, settings: Settings, first_bytes: usize) -> bool {
+        self.settings == settings && self.first_bytes.abs_diff(first_bytes) <= first_bytes / 20
+    }
+}
+
+fn quality_to_crf(quality: u8) -> u8 {
+    ((100 - quality.clamp(1, 100)) as u16 * 63).div_ceil(99) as u8
+}
+
+fn candidate(
+    packet: &[u8],
+    limit: usize,
+    wrap: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    let obu = payload(packet);
+    // The container can only add bytes. Avoid a second large allocation when
+    // the packet already exceeds the cap, then check the actual AVIF as well.
+    if obu.len() >= limit {
+        return Ok(None);
+    }
+    let bytes = wrap(obu)?;
+    Ok((bytes.len() < limit).then_some(bytes))
 }
 
 pub(super) fn try_encode<T: Pod>(
@@ -194,14 +243,15 @@ pub(super) fn try_encode<T: Pod>(
         height,
         planes,
     };
-    let first = ((100 - cfg.quality.clamp(1, 100)) as u16 * 63).div_ceil(99) as u8;
+    let first = quality_to_crf(cfg.quality);
     let limit = cfg.size_limit_bytes();
     // All-intra trades compression efficiency for speed, with identical decoded
     // planes at CRF 0. Retry the denser lossless mode before lowering quality
     // if the file is too large, or if FFmpeg lacks all-intra support.
     if first == 0
-        && let Ok(bytes) = frame.packet(&exe, cfg, 0, true).and_then(|obu| wrap(&obu))
-        && bytes.len() < limit
+        && let Ok(Some(bytes)) = frame
+            .packet(&exe, cfg, 0, true)
+            .and_then(|packet| candidate(&packet, limit, &wrap))
     {
         return Some(Ok(EncodedScreenshot {
             encoder: "libaom-allintra",
@@ -210,14 +260,45 @@ pub(super) fn try_encode<T: Pod>(
             attempts: 1,
         }));
     }
-    let search = search_crf(
+    static LAST: Mutex<Option<Hint>> = Mutex::new(None);
+    let settings = Settings {
+        width,
+        height,
+        hdr: size_of::<T>() == 2,
+        chroma: cfg.chroma_subsampling,
+        speed: cfg.speed,
         first,
         limit,
-        |crf| wrap(&frame.packet(&exe, cfg, crf, false)?),
-        |low| frame.estimate(&exe, cfg, low),
+    };
+    let first_bytes = std::cell::Cell::new(0);
+    let search = search_crf(
+        first,
+        |crf| {
+            let packet = frame.packet(&exe, cfg, crf, false)?;
+            if crf == first {
+                first_bytes.set(packet.len());
+            }
+            candidate(&packet, limit, &wrap)
+        },
+        |low| {
+            let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hint) = last.filter(|h| h.matches(settings, first_bytes.get())) {
+                tracing::debug!(crf = hint.crf, "Reused AVIF size estimate");
+                Ok(hint.crf)
+            } else {
+                frame.estimate(&exe, cfg, low)
+            }
+        },
     );
     match search {
         Ok(Some(mut encoded)) => {
+            if encoded.attempts > 1 {
+                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Hint {
+                    settings,
+                    first_bytes: first_bytes.get(),
+                    crf: quality_to_crf(encoded.quality),
+                });
+            }
             encoded.attempts += u8::from(first == 0);
             Some(Ok(encoded))
         }
@@ -234,8 +315,7 @@ pub(super) fn try_encode<T: Pod>(
 
 fn search_crf(
     first: u8,
-    limit: usize,
-    mut encode: impl FnMut(u8) -> Result<Vec<u8>>,
+    mut encode: impl FnMut(u8) -> Result<Option<Vec<u8>>>,
     estimate: impl FnOnce(u8) -> Result<u8>,
 ) -> Result<Option<EncodedScreenshot>> {
     let mut low = first;
@@ -247,8 +327,8 @@ fn search_crf(
     while low <= high {
         attempts += 1;
         let bytes = encode(crf)?;
-        let fits = bytes.len() < limit;
-        if fits {
+        let fits = bytes.is_some();
+        if let Some(bytes) = bytes {
             best = Some(EncodedScreenshot {
                 encoder: "libaom",
                 bytes,
@@ -285,13 +365,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_packets_skip_wrapping_and_container_counts_toward_limit() {
+        assert!(
+            candidate(&[1; 10], 10, |_| panic!("oversized packet"))
+                .unwrap()
+                .is_none()
+        );
+        let packet = [0x12, 0, 0x0a, 1, 2];
+        let wrap = |obu: &[u8]| {
+            assert_eq!(obu, &[0x0a, 1, 2]);
+            Ok(vec![1; 5])
+        };
+        assert!(candidate(&packet, 5, wrap).unwrap().is_none());
+        assert_eq!(candidate(&packet, 6, wrap).unwrap(), Some(vec![1; 5]));
+    }
+
+    #[test]
+    fn hints_require_similar_size_and_matching_settings() {
+        let settings = Settings {
+            width: 3840,
+            height: 2160,
+            hdr: true,
+            chroma: ChromaSubsampling::Cs444,
+            speed: 4,
+            first: 0,
+            limit: 8_000_000,
+        };
+        let hint = Hint {
+            settings,
+            first_bytes: 1000,
+            crf: 10,
+        };
+        assert!(hint.matches(settings, 1010));
+        assert!(!hint.matches(settings, 1200));
+        assert!(!hint.matches(
+            Settings {
+                hdr: false,
+                ..settings
+            },
+            1000
+        ));
+        assert!(!hint.matches(
+            Settings {
+                limit: 1_000_000,
+                ..settings
+            },
+            1000
+        ));
+        for crf in 0..=63 {
+            assert_eq!(quality_to_crf(100 - (u16::from(crf) * 99 / 63) as u8), crf);
+        }
+    }
+
+    #[test]
     fn first_fit_skips_sampling_and_respects_ceiling() {
         let result = search_crf(
             12,
-            101,
             |crf| {
                 assert_eq!(crf, 12);
-                Ok(vec![0; 100])
+                Ok(Some(vec![0; 100]))
             },
             |_| panic!("tried to estimate a frame that already fits"),
         )
@@ -307,11 +439,10 @@ mod tests {
                 let mut tried = Vec::new();
                 let result = search_crf(
                     0,
-                    100,
                     |crf| {
                         assert!(!tried.contains(&crf));
                         tried.push(crf);
-                        Ok(vec![crf; if crf < threshold { 100 } else { 99 }])
+                        Ok((crf >= threshold).then(|| vec![crf; 99]))
                     },
                     |_| Ok(guess),
                 )

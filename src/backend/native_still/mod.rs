@@ -1,6 +1,6 @@
 //! Phase 2: Native True-HDR Screenshots (10-bit HDR AVIF + SDR AVIF).
 //!
-//! Pipeline (0% idle overhead, invoked strictly on hotkey press):
+//! On-demand pipeline (no continuous capture):
 //! 1. Query target monitor HDR/SDR advanced color state via Win32 DisplayConfig.
 //! 2. Grab a single `R16G16B16A16_FLOAT` scRGB (HDR) or `B8G8R8A8_UNORM` (SDR) frame
 //!    via Windows Graphics Capture (`CreateFreeThreaded`).
@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::backend::native_still::capture::{CapturedFrame, CapturedPixels, capture_monitor_frame};
 use crate::backend::native_still::color::{
-    convert_bgra8_srgb_to_bt709_8bit, convert_scrgb16f_to_bt2020_pq_10bit,
+    convert_bgr8_srgb_to_bt709_8bit, convert_scrgb16f_to_bt2020_pq_10bit,
 };
 use crate::backend::native_still::display::query_target_monitor;
 use crate::backend::native_still::encode::{encode_hdr, encode_sdr};
@@ -59,7 +59,7 @@ pub fn current_foreground_hwnd() -> isize {
 }
 
 /// Stage 1: queries the monitor HDR state and grabs a single WGC frame to CPU RAM,
-/// then immediately releases all D3D11 and WGC resources (0% idle overhead).
+/// then closes WGC and releases staging memory. Only the device stays warm briefly.
 pub fn capture_native_frame(
     foreground_hwnd: isize,
     capture_cursor: bool,
@@ -128,9 +128,9 @@ pub fn finalize_backend_png(
         });
     }
 
-    let mut rgba = reader.decode()?.into_rgba8();
-    let (width, height) = rgba.dimensions();
-    for pixel in rgba.pixels_mut() {
+    let mut rgb = reader.decode()?.into_rgb8();
+    let (width, height) = rgb.dimensions();
+    for pixel in rgb.pixels_mut() {
         pixel.0.swap(0, 2);
     }
     let captured = PreparedNativeCapture {
@@ -138,7 +138,7 @@ pub fn finalize_backend_png(
         frame: CapturedFrame {
             width,
             height,
-            pixels: CapturedPixels::Bgra8Srgb(rgba.into_raw()),
+            pixels: CapturedPixels::Bgr8Srgb(rgb.into_raw()),
         },
         capture_ms: start.elapsed().as_millis(),
     };
@@ -157,25 +157,25 @@ pub fn encode_and_save_avif(
     let height = captured.frame.height;
 
     let (encoded, is_hdr, convert_ms) = match captured.frame.pixels {
-        CapturedPixels::Rgba16Float(rgba16f) => {
+        CapturedPixels::Rgb16Float(rgb16f) => {
             let yuv = convert_scrgb16f_to_bt2020_pq_10bit(
-                &rgba16f,
+                &rgb16f,
                 width as usize,
                 height as usize,
                 config.chroma_subsampling,
             );
-            drop(rgba16f);
+            drop(rgb16f);
             let convert_ms = t_encode.elapsed().as_millis();
             (encode_hdr(&yuv, config)?, true, convert_ms)
         }
-        CapturedPixels::Bgra8Srgb(bgra8) => {
-            let yuv = convert_bgra8_srgb_to_bt709_8bit(
-                &bgra8,
+        CapturedPixels::Bgr8Srgb(bgr8) => {
+            let yuv = convert_bgr8_srgb_to_bt709_8bit(
+                &bgr8,
                 width as usize,
                 height as usize,
                 config.chroma_subsampling,
             );
-            drop(bgra8);
+            drop(bgr8);
             let convert_ms = t_encode.elapsed().as_millis();
             (encode_sdr(&yuv, config)?, false, convert_ms)
         }
@@ -306,13 +306,13 @@ mod tests {
     #[ignore = "generates an HDR gradient for external decoder verification"]
     fn synthetic_hdr_gradient() {
         let (width, height) = (1920, 1080);
-        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
         for y in 0..height {
             for x in 0..width {
                 // Sweep half-float values up to 12.5 scRGB (1,000 nits).
                 let red = (x * 0x4a00 / (width - 1)) as u16;
                 let green = (y * 0x4a00 / (height - 1)) as u16;
-                rgba.extend_from_slice(&[red, green, 0x3800, 0x3c00]);
+                rgb.extend_from_slice(&[red, green, 0x3800]);
             }
         }
         let captured = PreparedNativeCapture {
@@ -320,7 +320,7 @@ mod tests {
             frame: CapturedFrame {
                 width,
                 height,
-                pixels: CapturedPixels::Rgba16Float(rgba),
+                pixels: CapturedPixels::Rgb16Float(rgb),
             },
             capture_ms: 0,
         };
@@ -341,7 +341,11 @@ mod tests {
         let frame = CapturedFrame {
             width,
             height,
-            pixels: CapturedPixels::Bgra8Srgb(noisy_frame(width, height).into_raw()),
+            pixels: CapturedPixels::Bgr8Srgb(
+                image::DynamicImage::ImageRgba8(noisy_frame(width, height))
+                    .into_rgb8()
+                    .into_raw(),
+            ),
         };
         let captured = PreparedNativeCapture {
             monitor_name: "Synthetic".into(),
@@ -361,6 +365,35 @@ mod tests {
             start.elapsed()
         );
         assert!(result.bytes_written < 8_000_000);
+    }
+
+    #[test]
+    #[ignore = "captures a live monitor burst without saving images"]
+    fn live_capture_burst() {
+        let fg = current_foreground_hwnd();
+        let mut times = Vec::new();
+        for i in 0..11 {
+            let shot = capture_native_frame(fg, false).expect("WGC capture failed");
+            let pixels = shot.frame.width as usize * shot.frame.height as usize;
+            let bytes = match shot.frame.pixels {
+                CapturedPixels::Rgb16Float(data) => {
+                    assert_eq!(data.len(), pixels * 3);
+                    data.len() * 2
+                }
+                CapturedPixels::Bgr8Srgb(data) => {
+                    assert_eq!(data.len(), pixels * 3);
+                    data.len()
+                }
+            };
+            println!("shot {i}: {} ms, {bytes} raw bytes", shot.capture_ms);
+            times.push(shot.capture_ms);
+        }
+        times[1..].sort_unstable();
+        println!(
+            "first {} ms, subsequent median {} ms",
+            times[0],
+            (times[5] + times[6]) / 2
+        );
     }
 
     #[test]

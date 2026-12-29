@@ -199,14 +199,14 @@ pub fn bt709_rgb8_to_ycbcr_8bit_full(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     (y8, cb8, cr8)
 }
 
-/// Converts a tightly packed `R16G16B16A16_FLOAT` scRGB frame into a 10-bit BT.2020 PQ planar YCbCr frame.
+/// Converts a tightly packed `RGB16F` scRGB frame into a 10-bit BT.2020 PQ planar YCbCr frame.
 pub fn convert_scrgb16f_to_bt2020_pq_10bit(
-    rgba16f: &[u16],
+    rgb16f: &[u16],
     width: usize,
     height: usize,
     subsampling: ChromaSubsampling,
 ) -> YuvPlanar10 {
-    assert_eq!(rgba16f.len(), width * height * 4);
+    assert_eq!(rgb16f.len(), width * height * 3);
     let lut = f16_lut();
     let pq = PqTable::get();
 
@@ -216,8 +216,8 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
     };
 
     let mut y_plane = vec![0u16; width * height];
-    let mut cb_plane = vec![512u16; chroma_width * chroma_height];
-    let mut cr_plane = vec![512u16; chroma_width * chroma_height];
+    let mut cb_plane = vec![0u16; chroma_width * chroma_height];
+    let mut cr_plane = vec![0u16; chroma_width * chroma_height];
 
     let workers = super::screenshot_workers();
 
@@ -243,12 +243,12 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                     cb_rest = cb_next;
                     cr_rest = cr_next;
 
-                    let src_chunk = &rgba16f[row_start * width * 4..row_end * width * 4];
+                    let src_chunk = &rgb16f[row_start * width * 3..row_end * width * 3];
                     handles.push(s.spawn(move || {
                         let mut local_max: f32 = 0.0;
                         let mut local_sum: f64 = 0.0;
                         for idx in 0..pix_count {
-                            let base = idx * 4;
+                            let base = idx * 3;
                             let r = lut[src_chunk[base] as usize];
                             let g = lut[src_chunk[base + 1] as usize];
                             let b = lut[src_chunk[base + 2] as usize];
@@ -312,7 +312,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                     cb_rest = cb_next;
                     cr_rest = cr_next;
 
-                    let src_chunk = &rgba16f[luma_row_start * width * 4..luma_row_end * width * 4];
+                    let src_chunk = &rgb16f[luma_row_start * width * 3..luma_row_end * width * 3];
 
                     handles.push(s.spawn(move || {
                         let mut local_max: f32 = 0.0;
@@ -350,11 +350,11 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                 let has_x1 = x0 + 1 < width;
                                 let x1 = if has_x1 { x0 + 1 } else { x0 };
 
-                                let p00 = decode_pq(src_chunk, (r0 * width + x0) * 4, true);
+                                let p00 = decode_pq(src_chunk, (r0 * width + x0) * 3, true);
                                 y_chunk[r0 * width + x0] = p00.0;
 
                                 let p01 = if has_x1 {
-                                    let p = decode_pq(src_chunk, (r0 * width + x1) * 4, true);
+                                    let p = decode_pq(src_chunk, (r0 * width + x1) * 3, true);
                                     y_chunk[r0 * width + x1] = p.0;
                                     p
                                 } else {
@@ -362,7 +362,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                 };
 
                                 let p10 = if has_r1 {
-                                    let p = decode_pq(src_chunk, (r1 * width + x0) * 4, true);
+                                    let p = decode_pq(src_chunk, (r1 * width + x0) * 3, true);
                                     y_chunk[r1 * width + x0] = p.0;
                                     p
                                 } else {
@@ -370,7 +370,7 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
                                 };
 
                                 let p11 = if has_r1 && has_x1 {
-                                    let p = decode_pq(src_chunk, (r1 * width + x1) * 4, true);
+                                    let p = decode_pq(src_chunk, (r1 * width + x1) * 3, true);
                                     y_chunk[r1 * width + x1] = p.0;
                                     p
                                 } else if has_r1 {
@@ -434,14 +434,14 @@ pub fn convert_scrgb16f_to_bt2020_pq_10bit(
     }
 }
 
-/// Converts a tightly packed `B8G8R8A8_UNORM` sRGB frame into an 8-bit BT.709 planar YCbCr frame.
-pub fn convert_bgra8_srgb_to_bt709_8bit(
-    bgra8: &[u8],
+/// Converts a tightly packed `BGR8` sRGB frame into an 8-bit BT.709 planar YCbCr frame.
+pub fn convert_bgr8_srgb_to_bt709_8bit(
+    bgr8: &[u8],
     width: usize,
     height: usize,
     subsampling: ChromaSubsampling,
 ) -> YuvPlanar8 {
-    assert_eq!(bgra8.len(), width * height * 4);
+    assert_eq!(bgr8.len(), width * height * 3);
 
     let (chroma_width, chroma_height) = match subsampling {
         ChromaSubsampling::Cs420 => (width.div_ceil(2), height.div_ceil(2)),
@@ -449,8 +449,8 @@ pub fn convert_bgra8_srgb_to_bt709_8bit(
     };
 
     let mut y_plane = vec![0u8; width * height];
-    let mut cb_plane = vec![128u8; chroma_width * chroma_height];
-    let mut cr_plane = vec![128u8; chroma_width * chroma_height];
+    let mut cb_plane = vec![0u8; chroma_width * chroma_height];
+    let mut cr_plane = vec![0u8; chroma_width * chroma_height];
 
     let workers = super::screenshot_workers();
 
@@ -474,10 +474,10 @@ pub fn convert_bgra8_srgb_to_bt709_8bit(
                     cb_rest = cb_next;
                     cr_rest = cr_next;
 
-                    let src_chunk = &bgra8[row_start * width * 4..row_end * width * 4];
+                    let src_chunk = &bgr8[row_start * width * 3..row_end * width * 3];
                     s.spawn(move || {
                         for idx in 0..pix_count {
-                            let base = idx * 4;
+                            let base = idx * 3;
                             let (y, cb, cr) = bt709_rgb8_to_ycbcr_8bit_full(
                                 src_chunk[base + 2],
                                 src_chunk[base + 1],
@@ -515,7 +515,7 @@ pub fn convert_bgra8_srgb_to_bt709_8bit(
                     cb_rest = cb_next;
                     cr_rest = cr_next;
 
-                    let src_chunk = &bgra8[luma_row_start * width * 4..luma_row_end * width * 4];
+                    let src_chunk = &bgr8[luma_row_start * width * 3..luma_row_end * width * 3];
 
                     s.spawn(move || {
                         let decode = |src: &[u8], offset: usize| -> (u8, u8, u8) {
@@ -537,11 +537,11 @@ pub fn convert_bgra8_srgb_to_bt709_8bit(
                                 let has_x1 = x0 + 1 < width;
                                 let x1 = if has_x1 { x0 + 1 } else { x0 };
 
-                                let p00 = decode(src_chunk, (r0 * width + x0) * 4);
+                                let p00 = decode(src_chunk, (r0 * width + x0) * 3);
                                 y_chunk[r0 * width + x0] = p00.0;
 
                                 let p01 = if has_x1 {
-                                    let p = decode(src_chunk, (r0 * width + x1) * 4);
+                                    let p = decode(src_chunk, (r0 * width + x1) * 3);
                                     y_chunk[r0 * width + x1] = p.0;
                                     p
                                 } else {
@@ -549,7 +549,7 @@ pub fn convert_bgra8_srgb_to_bt709_8bit(
                                 };
 
                                 let p10 = if has_r1 {
-                                    let p = decode(src_chunk, (r1 * width + x0) * 4);
+                                    let p = decode(src_chunk, (r1 * width + x0) * 3);
                                     y_chunk[r1 * width + x0] = p.0;
                                     p
                                 } else {
@@ -557,7 +557,7 @@ pub fn convert_bgra8_srgb_to_bt709_8bit(
                                 };
 
                                 let p11 = if has_r1 && has_x1 {
-                                    let p = decode(src_chunk, (r1 * width + x1) * 4);
+                                    let p = decode(src_chunk, (r1 * width + x1) * 3);
                                     y_chunk[r1 * width + x1] = p.0;
                                     p
                                 } else if has_r1 {
@@ -671,12 +671,32 @@ mod tests {
     }
 
     #[test]
+    fn packed_pixels_preserve_row_and_channel_order() {
+        let bgr = [
+            0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 64, 64, 64,
+        ];
+        let rgb = [
+            0x3c00, 0, 0, 0, 0x3c00, 0, 0, 0, 0x3c00, 0, 0, 0, 0x3c00, 0x3c00, 0x3c00, 0, 0, 0,
+        ];
+        for mode in [ChromaSubsampling::Cs444, ChromaSubsampling::Cs420] {
+            let sdr = convert_bgr8_srgb_to_bt709_8bit(&bgr, 3, 2, mode);
+            assert_eq!(sdr.y, [54, 182, 18, 255, 0, 64]);
+            let hdr = convert_scrgb16f_to_bt2020_pq_10bit(&rgb, 3, 2, mode);
+            for (pixel, &y) in rgb.as_chunks::<3>().0.iter().zip(&hdr.y) {
+                let [r, g, b] = pixel.map(f16_to_f32);
+                let [pr, pg, pb] = scrgb_to_bt2020_linear(r, g, b).map(scrgb_linear_to_pq);
+                assert_eq!(y, bt2020_rgb_to_ycbcr_10bit_full(pr, pg, pb).0);
+            }
+        }
+    }
+
+    #[test]
     fn odd_dimensions_convert_cleanly_in_420_and_444() {
         // 3x3 scRGB 100-nit neutral gray (1.25 in f16 = 0x3d00)
         let f16_125: u16 = 0x3d00;
-        let rgba16f = vec![f16_125; 3 * 3 * 4];
+        let rgb16f = vec![f16_125; 3 * 3 * 3];
 
-        let p420 = convert_scrgb16f_to_bt2020_pq_10bit(&rgba16f, 3, 3, ChromaSubsampling::Cs420);
+        let p420 = convert_scrgb16f_to_bt2020_pq_10bit(&rgb16f, 3, 3, ChromaSubsampling::Cs420);
         assert_eq!(p420.y.len(), 9);
         assert_eq!(p420.chroma_width, 2);
         assert_eq!(p420.chroma_height, 2);
@@ -686,8 +706,8 @@ mod tests {
         assert_eq!(p420.cb[0], 512);
         assert_eq!(p420.cr[0], 512);
 
-        let bgra = vec![200u8; 3 * 3 * 4];
-        let sdr444 = convert_bgra8_srgb_to_bt709_8bit(&bgra, 3, 3, ChromaSubsampling::Cs444);
+        let bgr = vec![200u8; 3 * 3 * 3];
+        let sdr444 = convert_bgr8_srgb_to_bt709_8bit(&bgr, 3, 3, ChromaSubsampling::Cs444);
         assert_eq!(sdr444.y.len(), 9);
         assert_eq!(sdr444.cb.len(), 9);
         assert_eq!(sdr444.y[0], 200);

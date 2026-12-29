@@ -955,6 +955,7 @@ impl CoreController {
     }
 
     async fn handle_take_screenshot(&mut self) {
+        let started = Instant::now();
         // Reserve space before allocating GPU or CPU frame buffers. Allow one
         // shot to wait behind the active encoder without capturing stale frames.
         let Ok(slot) = self.screenshot_slots.clone().try_acquire_owned() else {
@@ -986,10 +987,20 @@ impl CoreController {
 
             match capture_res {
                 Ok(Ok(captured)) => {
+                    let acquired = Instant::now();
                     let show_preview = self.config.notifications.toast;
                     self.queue_screenshot(slot, game, move |config| {
+                        let dequeued = Instant::now();
                         let preview = show_preview.then(|| Thumbnail::from_frame(&captured.frame));
+                        let preview_ms = dequeued.elapsed().as_millis();
                         let saved = encode_and_save_avif(captured, reserved.path(), config)?;
+                        tracing::debug!(
+                            acquire_ms = acquired.duration_since(started).as_millis(),
+                            queue_ms = dequeued.duration_since(acquired).as_millis(),
+                            preview_ms,
+                            total_ms = started.elapsed().as_millis(),
+                            "Native screenshot request to disk"
+                        );
                         Ok((saved, preview))
                     });
                     return;

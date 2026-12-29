@@ -315,7 +315,7 @@ fn wrap_sdr(yuv: &YuvPlanar8, av1_obu: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::backend::native_still::color::{
-        convert_bgra8_srgb_to_bt709_8bit, convert_scrgb16f_to_bt2020_pq_10bit,
+        convert_bgr8_srgb_to_bt709_8bit, convert_scrgb16f_to_bt2020_pq_10bit,
     };
 
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -329,7 +329,7 @@ mod tests {
             ..Default::default()
         };
         let yuv =
-            convert_bgra8_srgb_to_bt709_8bit(&[64; 32 * 32 * 4], 32, 32, cfg.chroma_subsampling);
+            convert_bgr8_srgb_to_bt709_8bit(&[64; 32 * 32 * 3], 32, 32, cfg.chroma_subsampling);
         let encoded = encode_sdr(&yuv, &cfg).unwrap();
         assert_eq!(encoded.encoder, "rav1e");
         assert_eq!(parse_av1c_box(&encoded.bytes), (1, false, false, false));
@@ -407,20 +407,14 @@ mod tests {
         let width = 32;
         let height = 32;
         // 1000-nit HDR highlight gradient in f16 (0x4a00 = 12.5 scRGB)
-        let mut rgba16f = vec![0u16; width * height * 4];
-        for px in rgba16f.as_chunks_mut::<4>().0 {
-            px[0] = 0x4a00; // R: 1000 nits
-            px[1] = 0x3c00; // G: 80 nits
-            px[2] = 0x3800; // B: 40 nits
-            px[3] = 0x3c00; // A: 1.0
-        }
+        let rgb16f = [0x4a00u16, 0x3c00, 0x3800].repeat(width * height);
 
         let cfg = ScreenshotConfig {
             speed: 10,
             ..ScreenshotConfig::default()
         };
         let yuv =
-            convert_scrgb16f_to_bt2020_pq_10bit(&rgba16f, width, height, cfg.chroma_subsampling);
+            convert_scrgb16f_to_bt2020_pq_10bit(&rgb16f, width, height, cfg.chroma_subsampling);
         let avif = encode_hdr_bt2020_pq_avif(&yuv, &cfg).expect("encode HDR AVIF");
 
         // ISO-BMFF ftypavif header
@@ -448,12 +442,8 @@ mod tests {
             chroma_subsampling: ChromaSubsampling::Cs420,
             ..ScreenshotConfig::default()
         };
-        let yuv_420 = convert_scrgb16f_to_bt2020_pq_10bit(
-            &rgba16f,
-            width,
-            height,
-            cfg_420.chroma_subsampling,
-        );
+        let yuv_420 =
+            convert_scrgb16f_to_bt2020_pq_10bit(&rgb16f, width, height, cfg_420.chroma_subsampling);
         let avif_420 = encode_hdr_bt2020_pq_avif(&yuv_420, &cfg_420).expect("encode HDR 420 AVIF");
         assert_eq!(parse_av1c_box(&avif_420), (0, true, true, true));
     }
@@ -462,19 +452,13 @@ mod tests {
     fn encodes_valid_sdr_avif_with_bt709_srgb_cicp_box() {
         let width = 32;
         let height = 32;
-        let mut bgra = vec![0u8; width * height * 4];
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px[0] = 220;
-            px[1] = 140;
-            px[2] = 40;
-            px[3] = 255;
-        }
+        let bgr = [220u8, 140, 40].repeat(width * height);
 
         let cfg = ScreenshotConfig {
             speed: 10,
             ..ScreenshotConfig::default()
         };
-        let yuv = convert_bgra8_srgb_to_bt709_8bit(&bgra, width, height, cfg.chroma_subsampling);
+        let yuv = convert_bgr8_srgb_to_bt709_8bit(&bgr, width, height, cfg.chroma_subsampling);
         let avif = encode_sdr_srgb_avif(&yuv, &cfg).expect("encode SDR AVIF");
 
         assert!(contains_bytes(&avif[..32], b"ftypavif"));
