@@ -193,8 +193,8 @@ pub fn encode_and_save_avif(
     let planes = prepare_planes(captured.frame, config);
     let convert_ms = t_encode.elapsed().as_millis();
     let (encoded, is_hdr) = match planes {
-        Planes::Hdr(yuv) => (encode_hdr(&yuv, config)?, true),
-        Planes::Sdr(yuv) => (encode_sdr(&yuv, config)?, false),
+        Planes::Hdr(yuv) => (encode_hdr(yuv, config)?, true),
+        Planes::Sdr(yuv) => (encode_sdr(yuv, config)?, false),
     };
 
     let avif_bytes = encoded.bytes;

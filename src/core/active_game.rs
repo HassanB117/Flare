@@ -63,8 +63,13 @@ const NON_GAME_FULLSCREEN_EXES: &[&str] = &[
 
 /// Detects the active foreground game/application on demand (zero background polling).
 pub fn detect_active_game() -> String {
+    game_for_window(unsafe { GetForegroundWindow() }.0 as isize)
+}
+
+/// Use the same foreground window for the game folder and monitor selection.
+pub(super) fn game_for_window(raw: isize) -> String {
     unsafe {
-        let hwnd = GetForegroundWindow();
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
         if hwnd.0.is_null() {
             return FALLBACK_GAME_NAME.to_string();
         }

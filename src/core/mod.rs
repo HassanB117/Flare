@@ -1,8 +1,10 @@
 pub mod active_game;
 pub mod autostart;
+mod burst;
 pub mod gamebar;
 pub mod hotkeys;
 pub mod organizer;
+mod screenshots;
 pub mod xbox_share;
 
 use std::collections::VecDeque;
@@ -11,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -19,22 +21,18 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 use crate::backend::native_still::display::{DisplayColorSummary, query_primary_display_summary};
-use crate::backend::native_still::{
-    NativeStillResult, capture_native_frame, current_foreground_hwnd, encode_and_save_avif,
-    finalize_backend_png,
-};
 use crate::backend::obs_setup::{SetupStatus, check_setup_status};
 use crate::backend::{BackendEvent, BackendStatus, CaptureBackend, VideoUpdate};
-use crate::config::{Config, HotkeyConfig, IdleMode, ScreenshotConfig, format_replay_duration};
+use crate::config::{Config, HotkeyConfig, IdleMode, format_replay_duration};
 use crate::core::active_game::{detect_active_game, detect_fullscreen_game_for_hwnd};
-use crate::core::organizer::{capture_directory, organize_capture_async, reserve_capture_path};
+use crate::core::organizer::{capture_directory, organize_capture_async};
 use crate::core::xbox_share::XboxShareRuntimeStatus;
 use crate::ui::ipc::{
     DashboardProcessHandle, DashboardSnapshot, HostToUiMessage, SimpleDashboardAction,
     UiToHostMessage,
 };
 use crate::ui::notify::{self, CueKind};
-use crate::ui::preview::{CaptureKind, Preview, Thumbnail};
+use crate::ui::preview::{CaptureKind, Preview};
 
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 6;
 
@@ -101,8 +99,8 @@ pub struct CoreController {
     xbox_share_status: XboxShareRuntimeStatus,
     last_display: DisplayColorSummary,
     color_deadline: Option<Instant>,
-    screenshot_slots: Arc<Semaphore>,
-    screenshot_encode_sem: Arc<Semaphore>,
+    screenshots: burst::Burst<screenshots::Request>,
+    backend_shots: mpsc::Receiver<screenshots::BackendShot>,
 }
 
 impl CoreController {
@@ -120,6 +118,7 @@ impl CoreController {
             BackendStatus::Connecting
         };
         let last_display = query_primary_display_summary();
+        let (screenshots, backend_shots) = screenshots::start();
         Self {
             config,
             backend,
@@ -139,8 +138,8 @@ impl CoreController {
             xbox_share_status,
             last_display,
             color_deadline: None,
-            screenshot_slots: Arc::new(Semaphore::new(2)),
-            screenshot_encode_sem: Arc::new(Semaphore::new(1)),
+            screenshots,
+            backend_shots,
         }
     }
 
@@ -300,6 +299,7 @@ impl CoreController {
                         break;
                     }
                 }
+                Some(shot) = self.backend_shots.recv() => self.backend_shot(shot).await,
                 event = backend_events.recv() => {
                     match event {
                         Ok(ev) => self.handle_backend_event(ev).await,
@@ -331,7 +331,14 @@ impl CoreController {
         if let Some(handle) = self.dashboard.take() {
             let _ = handle.send(HostToUiMessage::Shutdown);
         }
+        // An in-flight native grab may still need OBS. Once capture finishes,
+        // stop recording without waiting for potentially slow AVIF encodes.
+        self.screenshots.close();
+        while let Some(shot) = self.backend_shots.recv().await {
+            self.backend_shot(shot).await;
+        }
         let after_preview = self.stop_backend().await && self.config.notifications.toast;
+        self.screenshots.idle().await;
         (self.ui_tx)(UiCommand::Quit { after_preview });
     }
 
@@ -631,7 +638,7 @@ impl CoreController {
 
                 if should_snap {
                     info!("Xbox Share one-click detected -> capturing native AVIF screenshot");
-                    self.handle_take_screenshot().await;
+                    self.handle_take_screenshot();
                 }
             }
             FlareAction::ToggleGameBarOverride => {
@@ -746,7 +753,7 @@ impl CoreController {
                 }
             }
             FlareAction::TakeScreenshot => {
-                self.handle_take_screenshot().await;
+                self.handle_take_screenshot();
             }
             FlareAction::ToggleReplayBuffer => {
                 if self.in_standby {
@@ -952,175 +959,6 @@ impl CoreController {
         self.share_long_press_fired = true;
         info!("Xbox Share long-press detected -> saving replay buffer clip");
         self.handle_action(FlareAction::SaveReplay).await;
-    }
-
-    async fn handle_take_screenshot(&mut self) {
-        let started = Instant::now();
-        // Reserve space before allocating GPU or CPU frame buffers. Allow one
-        // shot to wait behind the active encoder without capturing stale frames.
-        let Ok(slot) = self.screenshot_slots.clone().try_acquire_owned() else {
-            warn!("Screenshot skipped: both screenshot slots are occupied");
-            self.notify(
-                "Flare — Screenshot busy",
-                "Two screenshots are still saving. Try again shortly.",
-                CueKind::Error,
-            );
-            return;
-        };
-        let game = detect_active_game();
-        let ts = Local::now();
-        let out_dir = capture_directory(&self.config, &game);
-
-        if self.config.screenshots.native_hdr_avif {
-            let fg_hwnd = current_foreground_hwnd();
-            let screenshots = self.config.screenshots.clone();
-            let show_preview = self.config.notifications.toast;
-            let reserved = reserve_capture_path(&out_dir, ts, "avif");
-            info!(
-                game = %game,
-                path = %reserved.path().display(),
-                "Capturing native HDR/SDR AVIF screenshot"
-            );
-
-            let capture_res = tokio::task::spawn_blocking(move || {
-                capture_native_frame(fg_hwnd, &screenshots, show_preview)
-            })
-            .await;
-
-            match capture_res {
-                Ok(Ok(mut captured)) => {
-                    let acquired = Instant::now();
-                    self.queue_screenshot(slot, game, move |config| {
-                        let dequeued = Instant::now();
-                        let preview = if show_preview {
-                            Thumbnail::take_from_frame(&mut captured.frame)
-                        } else {
-                            None
-                        };
-                        let preview_ms = dequeued.elapsed().as_millis();
-                        let saved = encode_and_save_avif(captured, reserved.path(), config)?;
-                        tracing::debug!(
-                            acquire_ms = acquired.duration_since(started).as_millis(),
-                            queue_ms = dequeued.duration_since(acquired).as_millis(),
-                            preview_ms,
-                            total_ms = started.elapsed().as_millis(),
-                            "Native screenshot request to disk"
-                        );
-                        Ok((saved, preview))
-                    });
-                    return;
-                }
-                Ok(Err(err)) => {
-                    warn!(error = %err, "Native WGC screenshot failed");
-                    let backend_ready = matches!(self.last_status, BackendStatus::Ready { .. });
-                    if !self.config.screenshots.fallback_to_backend
-                        || self.in_standby
-                        || !backend_ready
-                    {
-                        self.notify(
-                            "Flare — Screenshot Failed",
-                            &err.to_string(),
-                            CueKind::Error,
-                        );
-                        return;
-                    }
-                    info!("Falling back to capture backend PNG screenshot");
-                }
-                Err(join_err) => {
-                    error!(error = %join_err, "Native screenshot worker panicked");
-                    let backend_ready = matches!(self.last_status, BackendStatus::Ready { .. });
-                    if !self.config.screenshots.fallback_to_backend
-                        || self.in_standby
-                        || !backend_ready
-                    {
-                        self.notify(
-                            "Flare — Screenshot Failed",
-                            &join_err.to_string(),
-                            CueKind::Error,
-                        );
-                        return;
-                    }
-                }
-            }
-        }
-
-        let staged = reserve_capture_path(&out_dir, ts, "png.tmp");
-        info!(game = %game, path = %staged.path().display(), "Taking backend screenshot");
-        match self.backend.take_screenshot(staged.path()).await {
-            Ok(_) => {
-                let png = reserve_capture_path(&out_dir, ts, "png");
-                let avif = reserve_capture_path(&out_dir, ts, "avif");
-                self.queue_screenshot(slot, game, move |config| {
-                    let result =
-                        finalize_backend_png(staged.path(), png.path(), avif.path(), config);
-                    if let Err(err) = std::fs::remove_file(staged.path())
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        warn!(error = %err, "Failed to remove staging PNG");
-                    }
-                    result.map(|saved| (saved, None))
-                });
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(staged.path()).await;
-                error!(error = %err, "Failed to take screenshot");
-                self.notify(
-                    "Flare — Screenshot Failed",
-                    &err.to_string(),
-                    CueKind::Error,
-                );
-            }
-        }
-    }
-
-    fn queue_screenshot(
-        &self,
-        slot: tokio::sync::OwnedSemaphorePermit,
-        game: String,
-        save: impl FnOnce(&ScreenshotConfig) -> anyhow::Result<(NativeStillResult, Option<Thumbnail>)>
-        + Send
-        + 'static,
-    ) {
-        let config = self.config.screenshots.clone();
-        let notifications = self.config.notifications.clone();
-        let ui = self.ui_tx.clone();
-        // The shutter confirms the frame is in hand. Only the preview confirms a saved file.
-        crate::ui::sound::play(&notifications, crate::config::SoundCue::Screenshot);
-        let sem = self.screenshot_encode_sem.clone();
-        tokio::spawn(async move {
-            let Ok(permit) = sem.acquire_owned().await else {
-                return;
-            };
-            let result = tokio::task::spawn_blocking(move || {
-                let _guards = (slot, permit);
-                save(&config)
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result);
-            match result {
-                Ok((res, preview)) => {
-                    let kind = CaptureKind::Screenshot {
-                        hdr: res.is_hdr,
-                        width: res.width,
-                        height: res.height,
-                        bytes: res.bytes_written,
-                        preview,
-                    };
-                    notify::capture_saved(&notifications, &*ui, kind, &game, &res.path).await;
-                }
-                Err(err) => {
-                    error!(error = %err, "Failed to encode/save screenshot");
-                    notify::notify_message(
-                        &notifications,
-                        &*ui,
-                        "Flare — Screenshot Encode Failed",
-                        &err.to_string(),
-                        CueKind::Error,
-                    );
-                }
-            }
-        });
     }
 
     async fn handle_backend_event(&mut self, event: BackendEvent) {

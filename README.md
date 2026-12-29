@@ -45,9 +45,9 @@ Captures go to `%USERPROFILE%\Videos\Flare` by default. Under **Settings → Gen
 
 ## Screenshots
 
-The shutter sound confirms that Flare captured a frame. The preview confirms the file was saved. Flare encodes one screenshot at a time and can hold one more frame while saving. If both slots are busy, Flare skips additional shots and reports that it is busy.
+The shutter sound confirms that Flare captured a frame. The preview confirms the file was saved. Flare can capture a second screenshot while saving the first. It saves shots in order and finishes accepted shots before quitting. If both slots are busy, Flare skips additional shots and reports that it is busy.
 
-Flare captures native-resolution 10-bit HDR or SDR AVIF. New configurations start at quality 100 with 4:4:4 chroma and a file size limit of 8 MB. Flare lowers the encoding quality as needed to fit the cap while keeping the original resolution and HDR metadata. Adjust the limit and quality under **Settings → Screenshots**.
+Flare captures native-resolution 10-bit HDR or SDR AVIF. New configurations start at quality 100 with 4:4:4 chroma and a file size limit of 8 MB. Flare lowers the encoding quality as needed to fit the cap while keeping the original resolution and HDR metadata. The built-in rav1e encoder reuses one prepared frame across quality retries. Adjust the limit and quality under **Settings → Screenshots**.
 
 **GPU color conversion (experimental)** is off by default. Enable it in **Settings → Screenshots** to convert the captured frame and generate its popup with Direct3D 11 before readback. This avoids holding both the full RGB frame and the converted planes in CPU memory. The GPU needs a temporary output buffer and the first use compiles a shader. If the GPU is already busy, CPU conversion may be faster. Flare tries CPU conversion on the same frame if the GPU path fails. Small rounding differences between the two paths are possible.
 
