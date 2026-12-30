@@ -18,6 +18,7 @@ Flare targets 64-bit Windows 11. Native screenshots also work when OBS is offlin
 
 - **Home** shows capture status, replay and recording controls, video settings and the output folder. The ring shows the configured replay length, then elapsed time during a Flare recording.
 - **Library** loads when opened. Search by filename or game, filter by media type and switch between grid and list views. Select a thumbnail to open it in the default Windows app. Use the three-dot menu to reveal or delete a file.
+- **Health** shows OBS frame rate, rendering and encoding lag, capture settings and memory usage. Set a baseline to compare runs.
 - **Hotkeys** manages keyboard shortcuts and Xbox Share controls.
 - **Settings** groups storage, video and replay, screenshots and engine behavior.
 
@@ -63,23 +64,58 @@ Use an OpenEXR viewer for HDR files. Flare tone maps the preview only. With True
 
 ## Replays and recording
 
+### Capture methods and performance
+
+Choose a method in **Settings → Video & replay**. Save any replay you want to keep, stop recording, then switch the engine to standby and wake it again. Flare applies source changes on startup in the idle, local `FlareCapture` scene.
+
+| Method | What gets recorded |
+| --- | --- |
+| Windows Graphics Capture (default) | The selected display, including the desktop. |
+| Desktop Duplication (DXGI) | The same display using the DXGI capture path. Check HDR and motion before keeping this setting. |
+| Game + display fallback | OBS tries to capture a fullscreen game and limits capture copies to the output frame rate. **Your desktop can appear** while waiting for the game or when capture is lost. |
+
+In game mode, Flare fits the game to the canvas and disables the display source when the game supplies a texture. OBS source events switch the display back on when the texture disappears. A five-second check recovers from missed events. Transitions can briefly show a blank frame. A game that freezes while still supplying a texture can escape detection.
+
+To compare methods, open **Health**, choose **Set baseline**, minimize the dashboard and play the same busy scene for a minute. Return to Health and compare both skipped-frame percentages. Repeat with the same CQP, resolution, game settings and replay duration. Check game FPS and frame times with the game's own benchmark. A clean capture alone cannot establish game performance.
+
+The Health tab reads OBS counters every two seconds while visible. Keep the dashboard process open to retain the baseline. Rendering and encoding losses can overlap. OBS can reset the output counters when a buffer restarts. The displayed RAM usage includes all of OBS, and the replay limit is a configured cap. Flare shows the quality value when it knows which setting was applied.
+
+### Frame rate and encoder preset
+
+Choose **30, 60, 90 or 120 FPS** in **Settings → Video & replay**. The same rate applies to recordings and instant replays. Flare defaults to 60 FPS. A frame at 120 FPS has 8.33 ms to render, compared with 16.67 ms at 60 FPS. The higher rate keeps your resolution, color mode and CQP setting. It can increase GPU load, file size and replay memory use.
+
+**Save any clip you want to keep before changing the rate or encoder preset.** Flare waits for ongoing recordings and pending replay saves. An active buffer starts fresh after the change. A paused buffer stays paused. Check **Health** for the actual capture rate and set a new baseline after each change.
+
+On AMD, start with the **Quality** encoder preset. If encoding lag increases, compare **Balanced** at the same CQP. Both leave pre-analysis disabled. The encoder preset controls how the hardware encodes frames. The separate video quality buttons adjust CQP. Flare preserves an existing preset until you select one.
+
+For a gaming performance check, run the same in-game benchmark with the engine in standby, then at 60 and 120 FPS. Compare game frame times, average FPS and 1% lows across repeat runs. Use 90 or 60 FPS if game performance falls or OBS consistently misses frames. Flare never changes the game's FPS limit, priority or graphics settings.
+
+### Video quality
+
 With **Match display HDR mode** enabled, Flare uses 10-bit Rec. 2100 PQ for HDR and 8-bit Rec. 709 for SDR. Home shows the connected OBS profile's color mode alongside the encoder. When Windows HDR changes on the primary display, Flare restarts its own OBS instance after recording and pending replay saves finish. Unsaved replay history clears. A paused buffer stays paused. Flare leaves external OBS instances, streams and virtual cameras alone.
 
-Flare requests two B-frames for AMD AV1 when supported to improve compression at the selected bitrate. Explicit B-frame settings are preserved.
+For new AMD AV1 HDR recordings and replays, Flare checks the first 64 KiB of the staged fragmented MP4 after OBS finishes saving. Some AMD files have an incomplete AV1 configuration header even though the frames contain the correct BT.2020 and PQ tags. On a matching OBS layout, Flare copies the first frame’s complete sequence header into the configuration, using the space from OBS’s placeholder 1,000/1,000-nit content light levels. This preserves the mastering display metadata, file length, audio, video samples and seek offsets. Other layouts, SDR and existing library files are left alone.
+
+For HDR playback, enable Windows HDR and use an HDR-capable player on the HDR display. Players may tone map video differently from image viewers. With FFmpeg and zscale, save popups and Library thumbnails use the same SDR tone curve as native screenshot previews. This preview conversion only runs on a single reduced frame.
+
+Flare requests two B-frames for AMD AV1 when supported to improve compression. Explicit B-frame settings are preserved.
 
 The replay buffer defaults to 30 seconds and can be set from 15 seconds to 15 minutes. **Always Ready** keeps the buffer running. **On-Demand** starts the capture engine when it detects a fullscreen game and puts it back into standby after idle time.
 
-OBS setup selects a hardware encoder based on your GPU. The video size presets are tuned for 1440p at 60 fps with AV1. Flare uses the display and encoder settings detected during setup.
+Flare uses constant quantization (CQP) for hardware recording and replay. Choose a preset in **Settings → Video & replay** or set a custom value from 1 to 51. Lower values preserve more detail and generally use more space. Hardware encoders can produce different results at the same value. The x264 software fallback uses CRF.
 
-| Preset | 30-second replay | 10-minute recording |
-| --- | ---: | ---: |
-| 75 MB/min | ~38 MB | ~750 MB |
-| 150 MB/min (default) | ~75 MB | ~1.5 GB |
-| 300 MB/min | ~150 MB | ~3 GB |
+| Quality | Value |
+| --- | ---: |
+| Efficient | 22 |
+| Balanced | 20 |
+| High | 18 |
+| Ultra (default) | 16 |
 
-These are targets, including one audio track. Actual size varies with scene complexity and variable bitrate encoding.
+On upgrade, old size presets and custom bitrate targets are replaced by Ultra. Files can be substantially larger than before. Close OBS once and let Flare start it to migrate the FlareCapture profile and activate the replay memory limit. Existing clips are unchanged.
 
-Choose a preset under **Settings → Video & replay**. OBS stays open when you switch. **Save any replay you want to keep before switching**, since changing the preset or replay length clears an active buffer. During recording, Flare applies the latest selection after the recording ends.
+OBS keeps compressed replay history up to the time or memory limit, whichever comes first. At Ultra, the 30-second memory ceilings are 640 MiB at 30 or 60 FPS, 896 MiB at 90 FPS and 1,152 MiB at 120 FPS, subject to available capacity. Flare caps longer buffers at one-eighth of total physical RAM or 8 GiB, whichever is smaller. The limit applies to buffered media. OBS allocates memory as needed and uses additional memory for processing. Busy scenes may shorten the saved clip. OBS starts saved clips at a keyframe, so a 30-second setting can yield about 28 to 30 seconds with the default two-second keyframe interval. If you need the full last 30 seconds, choose a longer buffer and check that it fits the memory budget.
+
+**Save any replay you want to keep before changing quality or duration.** Flare waits for recording and pending saves to finish, then restarts an active buffer once. Paused replay stays paused.
 
 For manual OBS configuration, see the [OBS setup reference](obs_blueprint/README.md).
 
@@ -96,9 +132,11 @@ The executable is written to `target\release\flare.exe`.
 
 To compare CPU and GPU conversion on a live Windows monitor, run `cargo test --release --locked live_color_conversion -- --ignored --nocapture`. It alternates capture paths, skips the first pair and reports median time through color conversion. It saves no screenshots and fails if GPU conversion falls back to the CPU.
 
+To check CQP replay on an AMD AV1 system with OBS Studio 33 and FFprobe installed, install FFmpeg with libx265 and zscale, close OBS and run `cargo test --locked portable_obs_cqp_replay -- --ignored --nocapture`. This uses a temporary portable copy of OBS, synthetic HDR color bars and a password-protected WebSocket connection. It checks quality changes and compares the encoded replay and thumbnail against the screenshot conversion. It does not benchmark game performance.
+
 ### Optional in-process AVIF encoder
 
-The v1.1.0 Windows package includes this encoder. For a local build, put CMake (4.2 or newer for Visual Studio 2026), NASM and Perl on `PATH` alongside the Windows build tools. Git for Windows includes Perl in its `usr\bin` directory. For an x64 MSVC build, run
+The Windows x64 release includes this encoder. For a local build, put CMake (4.2 or newer for Visual Studio 2026), NASM and Perl on `PATH` alongside the Windows build tools. Git for Windows includes Perl in its `usr\bin` directory. For an x64 MSVC build, run
 
 ```powershell
 ./scripts/package-windows.ps1

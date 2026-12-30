@@ -6,6 +6,9 @@ use egui::{Align2, Painter, Pos2, Rect, pos2, vec2};
 pub(super) struct Profile {
     video: Option<String>,
     encoder: Option<String>,
+    pub(super) amd: bool,
+    pub(super) preset: Option<crate::config::AmdPreset>,
+    pub(super) fps: Option<u32>,
 }
 
 impl Profile {
@@ -13,10 +16,17 @@ impl Profile {
         crate::backend::obs_setup::obs_config_dir()
             .ok()
             .and_then(|root| {
-                std::fs::read_to_string(root.join("basic/profiles").join(name).join("basic.ini"))
-                    .ok()
+                let dir = root.join("basic/profiles").join(name);
+                let mut profile =
+                    Self::parse(&std::fs::read_to_string(dir.join("basic.ini")).ok()?);
+                if profile.amd {
+                    profile.preset = std::fs::read(dir.join("recordEncoder.json"))
+                        .ok()
+                        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                        .and_then(|value| serde_json::from_value(value["preset"].clone()).ok());
+                }
+                Some(profile)
             })
-            .map(|ini| Self::parse(&ini))
             .unwrap_or_default()
     }
 
@@ -24,6 +34,10 @@ impl Profile {
         let mut section = "";
         let mut height = None;
         let mut fps = None;
+        let mut fractional = false;
+        let mut numerator = None;
+        let mut denominator = None;
+        let mut amd = false;
         let mut encoder = None;
         for line in ini.lines().map(str::trim) {
             if line.starts_with('[') {
@@ -34,9 +48,13 @@ impl Profile {
             };
             match (section, key.trim()) {
                 ("[Video]", "OutputCY") => height = val.trim().parse::<u32>().ok(),
+                ("[Video]", "FPSType") => fractional = val.trim() == "2",
+                ("[Video]", "FPSNum") => numerator = val.trim().parse::<u32>().ok(),
+                ("[Video]", "FPSDen") => denominator = val.trim().parse::<u32>().ok(),
                 ("[Video]", "FPSInt") => fps = val.trim().parse::<u32>().ok(),
                 ("[AdvOut]", "RecEncoder") => {
-                    let id = val.to_ascii_lowercase();
+                    let id = val.trim().to_ascii_lowercase();
+                    amd = id.ends_with("_texture_amf");
                     encoder = Some(
                         if id.contains("av1") {
                             "AV1"
@@ -53,7 +71,15 @@ impl Profile {
                 _ => {}
             }
         }
+        if fractional {
+            fps = numerator
+                .zip(denominator)
+                .and_then(|(n, d)| n.checked_div(d));
+        }
         Self {
+            amd,
+            fps,
+            preset: None,
             video: height.zip(fps).map(|(h, f)| format!("{h}p · {f} FPS")),
             encoder,
         }
@@ -496,6 +522,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_rate_takes_precedence_over_stale_integer() {
+        let p = Profile::parse(
+            "[Video]\nFPSType=2\nFPSInt=60\nFPSNum=120\nFPSDen=1\n[AdvOut]\nRecEncoder=av1_texture_amf",
+        );
+        assert_eq!(p.fps, Some(120));
+        assert!(p.amd);
+    }
+
+    #[test]
     fn reads_profile_without_assuming_video_defaults() {
         let profile = Profile::parse(
             "[Video]\r\nOutputCY=1440\r\nFPSInt=60\r\n[AdvOut]\r\nRecEncoder=h265_texture_amf\r\n",
@@ -546,9 +581,16 @@ mod tests {
         let ctx = egui::Context::default();
         apply_flare_theme(&ctx);
         let mut overflow = Vec::new();
+        app.health.request = Some(Instant::now());
+        app.health.receive(Some(crate::backend::obs::CaptureHealth {
+            source: Some("Windows Graphics Capture · fallback".into()),
+            encoder: Some("av1_texture_amf".into()),
+            ..Default::default()
+        }));
         for (tab, section) in [
             (Tab::Home, Section::General),
             (Tab::Captures, Section::General),
+            (Tab::Health, Section::General),
             (Tab::Hotkeys, Section::General),
             (Tab::Settings, Section::General),
             (Tab::Settings, Section::Engine),
@@ -571,6 +613,7 @@ mod tests {
                             app.render_home_tab(ui);
                         }
                         Tab::Captures => app.render_library(ui),
+                        Tab::Health => app.render_health(ui),
                         Tab::Hotkeys => app.render_hotkeys_tab(ui),
                         Tab::Settings => app.render_settings_tab(ui),
                     });

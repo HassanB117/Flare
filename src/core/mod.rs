@@ -46,6 +46,7 @@ pub fn reconnect_backoff_delay(attempt: u32) -> Duration {
 /// Semantic actions triggered by global hotkeys, tray menu items, dashboard UI, or Win32 events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlareAction {
+    RefreshHealth,
     OpenDashboard,
     ApplyConfig(Box<Config>),
     SaveReplay,
@@ -211,6 +212,7 @@ impl CoreController {
                     return;
                 }
                 UiToHostMessage::TriggerAction(simple) => match simple {
+                    SimpleDashboardAction::RefreshHealth => FlareAction::RefreshHealth,
                     SimpleDashboardAction::SaveReplay => FlareAction::SaveReplay,
                     SimpleDashboardAction::ToggleRecording => FlareAction::ToggleRecording,
                     SimpleDashboardAction::TakeScreenshot => FlareAction::TakeScreenshot,
@@ -550,6 +552,10 @@ impl CoreController {
     }
 
     async fn apply_video_settings(&mut self) {
+        if !self.pending_replays.is_empty() {
+            self.video_update = VideoUpdate::AfterReplaySave;
+            return;
+        }
         self.video_update = match self.backend.apply_video_settings().await {
             Ok(state) => state,
             Err(err) => {
@@ -571,13 +577,15 @@ impl CoreController {
             self.color_deadline = Some(Instant::now());
         }
         let duration_changed = old.replay_buffer_seconds != new.replay_buffer_seconds;
-        let bitrate_changed = old.video_bitrate_kbps != new.video_bitrate_kbps;
+        let quality_changed = old.video_cqp != new.video_cqp
+            || old.video_fps != new.video_fps
+            || old.amd_preset != new.amd_preset;
         self.backend.sync_config(new_cfg).await;
         if duration_changed {
             (self.ui_tx)(UiCommand::UpdateReplayDuration(new.replay_buffer_seconds));
         }
         if duration_changed
-            || bitrate_changed
+            || quality_changed
             || matches!(self.video_update, VideoUpdate::Failed(_))
         {
             self.apply_video_settings().await;
@@ -586,6 +594,21 @@ impl CoreController {
 
     async fn handle_action(&mut self, action: FlareAction) -> bool {
         match action {
+            FlareAction::RefreshHealth => {
+                if let Some(handle) = self.dashboard.as_ref().filter(|h| h.is_alive()) {
+                    let tx = handle.sender();
+                    let request = self.backend.health_request();
+                    // A busy encoder must never delay a replay hotkey.
+                    tokio::spawn(async move {
+                        let sample =
+                            tokio::time::timeout(std::time::Duration::from_millis(1500), request)
+                                .await
+                                .ok()
+                                .flatten();
+                        let _ = tx.send(HostToUiMessage::Health(sample.map(Box::new)));
+                    });
+                }
+            }
             FlareAction::OpenDashboard => {
                 self.open_or_focus_dashboard();
             }
@@ -972,6 +995,11 @@ impl CoreController {
                 {
                     return;
                 }
+                if matches!(status, BackendStatus::Connecting)
+                    && crate::backend::obs_setup::uses_local_flare_profile(&self.config.backend.obs)
+                {
+                    self.video_update = VideoUpdate::OnConnect;
+                }
                 if matches!(status, BackendStatus::Ready { .. }) {
                     self.reconnect_deadline = None;
                     if matches!(
@@ -1034,6 +1062,12 @@ impl CoreController {
                     .pending_replays
                     .pop_front()
                     .unwrap_or_else(|| (detect_active_game(), Local::now()));
+                if self.pending_replays.is_empty()
+                    && self.video_update == VideoUpdate::AfterReplaySave
+                {
+                    self.apply_video_settings().await;
+                    self.push_dashboard_snapshot();
+                }
                 let out_dir = capture_directory(&self.config, &game);
                 let notif_cfg = self.config.notifications.clone();
 

@@ -111,6 +111,21 @@ fn organize_capture(
             .with_context(|| format!("failed to create capture directory {}", parent.display()))?;
     }
 
+    // Only touch new files from Flare's private staging folder. The video
+    // remains playable as OBS wrote it if the layout or codec differs.
+    if ext.eq_ignore_ascii_case("mp4")
+        && source_path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "_staging")
+    {
+        match crate::backend::hdr_video::finalize(source_path) {
+            Ok(true) => tracing::info!("Matched MP4 AV1 configuration to the HDR video frames"),
+            Ok(false) => {}
+            Err(err) => tracing::warn!(error = %err, "Unable to update HDR video metadata"),
+        }
+    }
+
     match fs::rename(source_path, &dest) {
         Ok(()) => Ok(dest),
         Err(rename_err) if rename_err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {

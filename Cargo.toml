@@ -1,6 +1,6 @@
 [package]
 name = "flare"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Ultra-lightweight Windows 11 HDR screen and game capture companion for OBS"
 license = "MIT"
@@ -21,7 +21,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 obws = { version = "0.15", features = ["events"] }
 png = "0.18"
 rav1e = { version = "0.8", default-features = false, features = ["threading"] }
-rfd = "0.18"
+rfd = { version = "0.18", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -34,31 +34,24 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = "0.28"
 windows = { version = "0.101", features = [
-    "Foundation",
     "Storage_Streams",
     "Web_Http_Filters",
-    "Graphics",
     "Graphics_Capture",
-    "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Devices_Display",
     "Win32_Devices_HumanInterfaceDevice",
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
-    "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",

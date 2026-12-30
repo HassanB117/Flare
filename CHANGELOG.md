@@ -1,3 +1,38 @@
+# Flare v1.2.0 — Changelog
+
+Flare now supports **up to 120 FPS** for recordings and instant replays, with a new Health tab to help you compare capture settings.
+
+### Upgrading from v1.1.0
+
+1. Save any replay you want to keep, finish recording and exit Flare and OBS.
+2. Extract the Windows x64 ZIP and run **flare.exe**. Let Flare start OBS once to migrate the dedicated FlareCapture profile.
+3. Review **Settings → Video & replay**. Previous file-size and bitrate settings migrate to **Ultra (CQP 16)**. File sizes now vary with motion and may be substantially larger. Existing clips are unchanged.
+
+### Recording and replay
+
+- Choose 30, 60, 90 or 120 FPS. The default stays at 60 FPS. Higher frame rates can increase GPU load and storage use.
+- Choose a quality preset or set a custom CQP value. AMD users can also choose between Quality and Balanced encoder presets.
+- Replay memory limits now account for frame rate, quality, duration and installed RAM. Busy scenes and keyframe alignment can shorten saved clips.
+- Video setting changes wait for active recordings and pending saves. Changing quality, frame rate, encoder preset or duration clears unsaved replay history when the active buffer restarts. A paused buffer stays paused.
+
+### Capture sources and diagnostics
+
+- Windows Graphics Capture remains the default. Desktop Duplication (DXGI) and Game Capture with automatic display fallback are available on the next engine start.
+- **Game Capture can show your desktop** when a fullscreen game is unavailable or capture is lost.
+- The new **Health** tab shows OBS FPS, render time, skipped frames, encoder details and memory usage. Set a baseline to compare settings. Check game FPS and frame times separately.
+
+### HDR and compatibility
+
+- Improved HDR playback compatibility for new AMD AV1 recordings and replays by repairing incomplete MP4 configuration headers when detected.
+- Library thumbnails and save previews use consistent HDR tone mapping when FFmpeg with zscale is available.
+- Simplified OBS profile updates and removed unused dependencies. The Windows x64 package includes the native libaom screenshot encoder.
+
+### Validation
+
+Simultaneous recording and replay at 2560 × 1440, 120 FPS, 10-bit HDR and CQP 16 passed an isolated OBS test on an AMD Radeon RX 9060 XT using synthetic motion. Gaming performance depends on your hardware, game and settings.
+
+---
+
 # Flare v1.1.0 — Changelog
 
 ### 🖥️ Dashboard

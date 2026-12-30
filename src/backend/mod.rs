@@ -1,3 +1,4 @@
+pub(crate) mod hdr_video;
 pub mod native_still;
 pub mod obs;
 mod obs_audio;
@@ -39,6 +40,7 @@ pub enum VideoUpdate {
     #[default]
     Current,
     AfterRecording,
+    AfterReplaySave,
     OnConnect,
     Failed(String),
 }
@@ -67,9 +69,6 @@ pub enum BackendError {
     LaunchFailed(String),
     #[error("backend communication error: {0}")]
     Communication(String),
-    #[error("unsupported operation: {0}")]
-    #[allow(dead_code)]
-    Unsupported(String),
 }
 
 /// Clean boundary isolating capture-engine specifics from `core/` and `ui/`.
@@ -85,7 +84,7 @@ pub trait CaptureBackend: Send + Sync {
     async fn sync_config(&mut self, _cfg: &crate::config::Config) {}
 
     async fn set_replay_buffer(&mut self, enabled: bool) -> Result<(), BackendError>;
-    /// Apply bitrate, replay duration and memory as a single output change.
+    /// Apply quality, replay duration and memory as a single output change.
     async fn apply_video_settings(&mut self) -> Result<VideoUpdate, BackendError>;
     async fn save_replay(&mut self) -> Result<(), BackendError>;
 
@@ -95,6 +94,10 @@ pub trait CaptureBackend: Send + Sync {
     async fn take_screenshot(&mut self, target_path: &Path) -> Result<PathBuf, BackendError>;
 
     fn video_hdr(&self) -> Option<bool>;
+
+    fn health_request(
+        &self,
+    ) -> futures_util::future::BoxFuture<'static, Option<obs::CaptureHealth>>;
 
     /// Reopen only an idle, Flare-owned engine. Never stop an active recording.
     async fn match_display_color(&mut self, hdr: bool) -> Result<(), BackendError>;

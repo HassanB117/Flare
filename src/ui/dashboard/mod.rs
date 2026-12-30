@@ -6,6 +6,7 @@
 pub mod captures;
 pub mod hotkey_input;
 
+mod health;
 mod home;
 mod library;
 mod settings;
@@ -26,8 +27,8 @@ use crate::backend::obs_setup::{SetupStatus, check_setup_status};
 use crate::backend::{BackendStatus, VideoUpdate};
 use crate::config::{
     ChromaSubsampling, Config, HotkeyConfig, IdleMode, MAX_REPLAY_BUFFER_SECONDS,
-    MIN_REPLAY_BUFFER_SECONDS, ScreenshotConfig, VIDEO_PRESETS_MB, estimated_video_mb,
-    format_replay_duration, recommended_replay_buffer_ram_mb, video_kbps_for_target,
+    MIN_REPLAY_BUFFER_SECONDS, ScreenshotConfig, VIDEO_PRESETS, format_replay_duration,
+    recommended_replay_buffer_ram_mb,
 };
 use crate::core::autostart;
 use crate::core::gamebar;
@@ -43,6 +44,7 @@ use super::theme::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Home,
+    Health,
     Captures,
     Hotkeys,
     Settings,
@@ -95,6 +97,7 @@ struct FlareDashboardApp {
     rx: mpsc::Receiver<HostToUiMessage>,
     stdout_lock: Mutex<io::Stdout>,
     tab: Tab,
+    health: health::Monitor,
     library: library::Library,
     section: settings::Section,
     profile: home::Profile,
@@ -175,6 +178,7 @@ impl FlareDashboardApp {
             rx,
             stdout_lock: Mutex::new(io::stdout()),
             tab: Tab::Home,
+            health: Default::default(),
             library: library::Library::default(),
             section: settings::Section::General,
             profile,
@@ -215,14 +219,35 @@ impl FlareDashboardApp {
                     if snap.config.output_dir != self.state.config.output_dir {
                         self.library = library::Library::default();
                     }
+                    let preset_changed = self.profile.amd
+                        && snap.config.backend.obs.amd_preset.is_some()
+                        && self.profile.preset != snap.config.backend.obs.amd_preset;
                     if snap.config.backend.obs.profile != self.state.config.backend.obs.profile
                         || snap.obs_setup_ready != self.state.obs_setup_ready
+                        || (snap.video_update == VideoUpdate::Current
+                            && (self.state.video_update != VideoUpdate::Current
+                                || preset_changed
+                                || self.profile.fps != Some(snap.config.backend.obs.video_fps))
+                            && matches!(snap.status, BackendStatus::Ready { .. }))
                         || (matches!(snap.status, BackendStatus::Ready { .. })
                             && !matches!(self.state.status, BackendStatus::Ready { .. }))
                     {
-                        self.profile = home::Profile::load(&snap.config.backend.obs.profile);
+                        let updated = home::Profile::load(&snap.config.backend.obs.profile);
+                        if updated.fps != self.profile.fps || updated.preset != self.profile.preset
+                        {
+                            self.health = Default::default();
+                        }
+                        self.profile = updated;
+                    }
+                    if !matches!(snap.status, BackendStatus::Ready { .. }) {
+                        self.health = Default::default();
                     }
                     self.state = *snap;
+                }
+                HostToUiMessage::Health(sample) => {
+                    if matches!(self.state.status, BackendStatus::Ready { .. }) {
+                        self.health.receive(sample.map(|s| *s));
+                    }
                 }
                 HostToUiMessage::Focus => {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -328,6 +353,7 @@ impl eframe::App for FlareDashboardApp {
                         self.trigger(action);
                     }
                 }
+                Tab::Health => self.render_health(ui),
                 Tab::Captures => self.render_library(ui),
                 Tab::Hotkeys => self.render_hotkeys_tab(ui),
                 Tab::Settings => self.render_settings_tab(ui),

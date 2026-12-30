@@ -19,11 +19,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::backend::ffmpeg_path;
 use crate::backend::native_still::capture::{
     CapturedFrame, CapturedPixels, PREVIEW_SIZE, preview_size,
 };
 use crate::backend::native_still::color::f16_to_f32;
+use crate::backend::{ffmpeg_path, hdr_video};
 use crate::ui::dashboard::captures::format_bytes;
 
 const WIDTH: i32 = 382;
@@ -72,9 +72,7 @@ impl Thumbnail {
                                 .iter()
                                 .map(|i| f16_to_f32(data[i * 3 + 2 - channel]))
                                 .sum();
-                            // Reinhard tone mapping and display gamma for the SDR popup only.
-                            let linear = (total * 0.25).max(0.0);
-                            ((linear / (1.0 + linear)).powf(1.0 / 2.2) * 255.0).round() as u8
+                            preview_channel(total * 0.25)
                         }
                     };
                 }
@@ -192,27 +190,76 @@ impl Preview {
     }
 }
 
-// Videos and the OBS screenshot fallback only provide a file path.
-pub(super) async fn thumbnail(path: &Path) -> Option<Vec<u8>> {
+// Shared by native screenshots, video popups and library tiles. scRGB 1.0 = 80 nits.
+fn preview_channel(linear: f32) -> u8 {
+    let v = linear.max(0.0);
+    ((v / (1.0 + v)).powf(1.0 / 2.2) * 255.0).round() as u8
+}
+
+fn linear_preview(planar: &[u8]) -> Option<Vec<u8>> {
+    let count = (THUMB_W * THUMB_H) as usize;
+    if planar.len() != count * 12 {
+        return None;
+    }
+    let mut bgra = vec![255; count * 4];
+    // FFmpeg's gbrpf32le planes are G, B, R.
+    for (plane, channel) in [1, 0, 2].into_iter().enumerate() {
+        for (pixel, bytes) in planar[plane * count * 4..][..count * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let linear = f32::from_le_bytes(*bytes);
+            bgra[pixel * 4 + channel] = preview_channel(linear);
+        }
+    }
+    Some(bgra)
+}
+
+pub(crate) async fn thumbnail(path: &Path) -> Option<Vec<u8>> {
     let exe = ffmpeg_path()?;
     let scale = format!(
-        "scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+        "scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={THUMB_W}:{THUMB_H}:(ow-iw)/2:(oh-ih)/2"
     );
-    let pad = format!("pad={THUMB_W}:{THUMB_H}:(ow-iw)/2:(oh-ih)/2,format=bgra");
-    let filter = format!("{scale},{pad}");
-    let out = Command::new(&exe)
+    // Resize first. Only a single thumbnail-sized frame needs linearization.
+    if hdr_video::is_pq(path).await {
+        let filter =
+            format!("{scale},zscale=primaries=bt709:transfer=linear:npl=80,format=gbrpf32le");
+        if let Some(data) = decode_thumbnail(&exe, path, &filter).await
+            && let Some(pixels) = linear_preview(&data)
+        {
+            return Some(pixels);
+        }
+    }
+    // Also serves FFmpeg builds without zscale.
+    let data = decode_thumbnail(&exe, path, &format!("{scale},format=bgra")).await?;
+    (data.len() == (THUMB_W * THUMB_H * 4) as usize).then_some(data)
+}
+
+async fn decode_thumbnail(exe: &Path, path: &Path, filter: &str) -> Option<Vec<u8>> {
+    let out = Command::new(exe)
         .creation_flags(0x08000000 | 0x00004000)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .args(["-v", "error", "-nostdin", "-threads", "2", "-i"])
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
+            "-i",
+        ])
         .arg(path)
         .args([
             "-an",
             "-frames:v",
             "1",
             "-vf",
-            &filter,
+            filter,
             "-f",
             "rawvideo",
             "pipe:1",
@@ -220,10 +267,7 @@ pub(super) async fn thumbnail(path: &Path) -> Option<Vec<u8>> {
         .output()
         .await
         .ok()?;
-    if out.status.success() && out.stdout.len() == (THUMB_W * THUMB_H * 4) as usize {
-        return Some(out.stdout);
-    }
-    None
+    out.status.success().then_some(out.stdout)
 }
 
 thread_local! {
@@ -548,6 +592,17 @@ mod tests {
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);
         }
+    }
+
+    #[test]
+    fn pq_thumbnail_matches_native_scrgb_tone_curve() {
+        let count = (THUMB_W * THUMB_H) as usize;
+        let mut data = vec![0u8; count * 12];
+        data[..4].copy_from_slice(&1.0f32.to_le_bytes());
+        data[4 * count..4 * count + 4].copy_from_slice(&(-0.2f32).to_le_bytes());
+        data[8 * count..8 * count + 4].copy_from_slice(&12.5f32.to_le_bytes());
+        assert_eq!(&linear_preview(&data).unwrap()[..4], &[0, 186, 246, 255]);
+        assert!(linear_preview(&data[4..]).is_none());
     }
 
     #[test]

@@ -76,6 +76,7 @@ impl FlareDashboardApp {
                 for (tab, label) in [
                     (Tab::Home, "Home"),
                     (Tab::Captures, "Library"),
+                    (Tab::Health, "Health"),
                     (Tab::Hotkeys, "Hotkeys"),
                     (Tab::Settings, "Settings"),
                 ] {
@@ -84,7 +85,7 @@ impl FlareDashboardApp {
                         .size()
                         .x;
                     let width = if compact {
-                        (rect.width() - 40.) / 4.
+                        (rect.width() - 40.) / 5.
                     } else {
                         w + 26.
                     };

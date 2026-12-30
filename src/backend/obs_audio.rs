@@ -96,7 +96,10 @@ pub async fn configure(client: &Client) -> Result<()> {
     ensure!(
         sources.iter().all(|s| matches!(
             (s.id.name.as_str(), s.unversioned_kind.as_str()),
-            (DESKTOP, "wasapi_output_capture") | (MIX, _) | ("Display Capture", "monitor_capture")
+            (DESKTOP, "wasapi_output_capture")
+                | (MIX, _)
+                | ("Display Capture", "monitor_capture")
+                | (super::obs::capture::GAME, "game_capture")
         )),
         "Custom OBS sources"
     );

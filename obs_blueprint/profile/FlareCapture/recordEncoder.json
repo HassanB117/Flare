@@ -1,8 +1,9 @@
 {
-    "rate_control": "VBR",
-    "bitrate": 19808,
-    "max_bitrate": 29712,
+    "rate_control": "CQP",
+    "cqp": 16,
     "keyint_sec": 2,
     "preset": "quality",
-    "profile": "main"
+    "profile": "main",
+    "pre_analysis": false,
+    "bf": 2
 }

@@ -34,7 +34,7 @@ Because OBS stores your monitor's exact native resolution and Windows audio devi
 Open **Settings → Video**:
 - **Base (Canvas) Resolution:** Native monitor resolution *(e.g. `2560x1440` or `3840x2160`)*
 - **Output (Scaled) Resolution:** **Identical to Base** *(no rescaling)*
-- **Common FPS Values:** `60`
+- **Integer FPS** — 60 by default. Choose 30, 60, 90 or 120 in Flare under **Settings → Video & replay**.
 
 Open **Settings → Advanced → Video**:
 - **Color Format:** **`P010 (10-bit, 4:2:0, 2 planes)`**
@@ -56,8 +56,9 @@ Open **Settings → Output → Output Mode: `Advanced`**:
   - *(Fallback if you ever need broader legacy player compatibility: **`AMD HW H.265 (HEVC)`** / `h265_texture_amf`)*
 - **Rescale Output:** **Unchecked**
 - **Encoder Settings (`AMD HW AV1`):**
-  - **Rate Control** — `VBR`
-  - **Video bitrate** — 9,808 / 19,808 / 39,808 kbps for approximately 75 / 150 / 300 MB per minute with 192 kbps audio. The template uses 150 MB/min.
+  - **Rate Control** — `CQP`
+  - **CQ Level** — 16 (Ultra). High uses 18, Balanced uses 20 and Efficient uses 22.
+  - **B-frames** — 2 when supported.
   - **Keyframe Interval:** `2 s`
   - **Preset** — `Quality`
   - **Profile:** `main` *(AMF automatically uses 10-bit Main profile with `P010`)*
@@ -68,7 +69,7 @@ Open **Settings → Output → Output Mode: `Advanced`**:
 ### Replay Buffer Tab
 - **Enable Replay Buffer:** **Checked**
 - **Maximum Replay Time:** **`30 s`**
-- **Maximum Memory** — `192 MB` for 30 seconds at the default preset. Flare adjusts this with bitrate and duration.
+- **Maximum Memory** — `640 MB` for 30 seconds at 60 FPS and CQP 16. Flare adjusts this limit with frame rate, quality, duration and installed RAM. Restart OBS after migrating from VBR so the limit takes effect.
 
 ---
 
@@ -83,6 +84,6 @@ Open **Settings → Output → Output Mode: `Advanced`**:
 ---
 
 ## Notes for Other GPUs (if Flare is shared later)
-- **NVIDIA RTX 40/50** — `jim_av1_nvenc` (AV1, VBR, preset `P5`).
-- **NVIDIA RTX 20/30** — `jim_hevc_nvenc` (HEVC `main10`, VBR, preset `P5`).
-- **Intel Arc** — `obs_qsv11_av1` (AV1, VBR, `TU3`).
+- **NVIDIA RTX 40/50** — `obs_nvenc_av1_tex` (AV1, CQP, preset `P5`).
+- **NVIDIA RTX 20/30** — `obs_nvenc_hevc_tex` (HEVC `main10`, CQP, preset `P5`).
+- **Intel Arc** — `obs_qsv11_av1` (AV1, CQP, `TU3`).

@@ -274,17 +274,6 @@ pub fn encode_and_save(
     })
 }
 
-/// Convenience helper performing both Stage 1 (WGC capture) and Stage 2 (encode + save).
-#[allow(dead_code)]
-pub fn capture_and_save(
-    foreground_hwnd: isize,
-    target_path: &Path,
-    config: &ScreenshotConfig,
-) -> Result<NativeStillResult> {
-    let captured = capture_native_frame(foreground_hwnd, config, false)?;
-    encode_and_save(captured, target_path, config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

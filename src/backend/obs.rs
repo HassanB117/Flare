@@ -3,12 +3,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub(super) mod capture;
 use super::obs_audio;
+use crate::config::CaptureMethod;
 use crate::ui::sound;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use obws::Client;
+use obws::client::{ConnectConfig, DEFAULT_BROADCAST_CAPACITY, DEFAULT_CONNECT_TIMEOUT};
 use obws::events::{Event, OutputState};
+use obws::requests::EventSubscription;
 use obws::requests::profiles::SetParameter;
 use obws::requests::sources::{SaveScreenshot, SourceId};
 use tokio::process::{Child, Command};
@@ -23,13 +27,13 @@ use windows::core::BOOL;
 
 use crate::backend::native_still::display::query_primary_display_summary;
 use crate::backend::obs_setup::{
-    is_obs_running, locate_obs_executable, obs_config_dir, sync_encoder_file,
-    sync_flare_profile_color_mode, sync_flare_profile_rec_path, sync_flare_profile_replay_buffer,
-    sync_flare_profile_video_bitrate,
+    is_obs_running, locate_obs_executable, obs_config_dir, profile, replace_encoder_file,
+    sync_encoder_file, uses_local_flare_profile,
 };
 use crate::backend::{BackendError, BackendEvent, BackendStatus, CaptureBackend, VideoUpdate};
 use crate::config::{
-    Config, ObsConfig, clamp_replay_buffer_seconds, recommended_replay_buffer_ram_mb,
+    AmdPreset, Config, ObsConfig, clamp_replay_buffer_seconds, clamp_video_cqp,
+    recommended_replay_buffer_ram_mb, validated_fps,
 };
 
 /// OBS Studio backend controlled strictly through `obs-websocket` v5 (`obws`).
@@ -40,6 +44,7 @@ pub struct ObsBackend {
     client: Arc<RwLock<Option<Arc<Client>>>>,
     obs_child: Option<Child>,
     event_task: Option<JoinHandle<()>>,
+    game_capture: Option<(capture::Pair, JoinHandle<()>)>,
     events_tx: broadcast::Sender<BackendEvent>,
     status: Arc<RwLock<BackendStatus>>,
     intentional_stop: Arc<AtomicBool>,
@@ -51,12 +56,13 @@ impl ObsBackend {
     pub fn new(config: ObsConfig) -> Self {
         let (events_tx, _) = broadcast::channel(64);
         Self {
-            applied_video: Some(VideoSettings::from(&config)),
+            applied_video: None,
             config,
             output_dir: None,
             client: Arc::new(RwLock::new(None)),
             obs_child: None,
             event_task: None,
+            game_capture: None,
             events_tx,
             status: Arc::new(RwLock::new(BackendStatus::Disconnected)),
             intentional_stop: Arc::new(AtomicBool::new(false)),
@@ -89,11 +95,19 @@ impl ObsBackend {
     }
 
     async fn connect_ws(&self) -> Result<Client, obws::error::Error> {
-        Client::connect(
-            &self.config.ws_host,
-            self.config.ws_port,
-            self.config.ws_password.as_deref(),
-        )
+        let game = uses_local_flare_profile(&self.config)
+            && self.config.capture_method == CaptureMethod::Game;
+        Client::connect_with_config(ConnectConfig {
+            host: &self.config.ws_host,
+            port: self.config.ws_port,
+            password: self.config.ws_password.as_deref(),
+            event_subscriptions: game.then_some(
+                EventSubscription::ALL | EventSubscription::SCENE_ITEM_TRANSFORM_CHANGED,
+            ),
+            dangerous: None,
+            broadcast_capacity: DEFAULT_BROADCAST_CAPACITY,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+        })
         .await
     }
 
@@ -107,32 +121,17 @@ impl ObsBackend {
             .parent()
             .ok_or_else(|| BackendError::LaunchFailed("invalid OBS executable path".to_string()))?;
 
-        if self.config.auto_match_display_hdr {
-            let display = query_primary_display_summary();
-            sync_flare_profile_color_mode(&self.config.profile, display.hdr_enabled)
-                .map_err(communication)?;
-        }
-
-        if let Some(ref out_dir) = self.output_dir
-            && let Err(err) = sync_flare_profile_rec_path(&self.config.profile, out_dir)
-        {
-            warn!(error = %err, "Failed to sync FlareCapture staging path before launch");
-        }
-
-        let replay_sync = sync_flare_profile_replay_buffer(
-            &self.config.profile,
-            self.config.replay_buffer_seconds,
-            self.config.video_bitrate_kbps,
-        );
-        if let Err(err) = &replay_sync {
-            warn!(error = %err, "Failed to sync FlareCapture replay buffer duration before launch");
-        }
-
-        let encoder_sync =
-            sync_flare_profile_video_bitrate(&self.config.profile, self.config.video_bitrate_kbps);
-        if let Err(err) = &encoder_sync {
-            warn!(error = %err, "Failed to sync FlareCapture video bitrate before launch");
-        }
+        let hdr = self
+            .config
+            .auto_match_display_hdr
+            .then(|| query_primary_display_summary().hdr_enabled);
+        profile::sync_before_launch(
+            &obs_config_dir().map_err(communication)?,
+            &self.config,
+            self.output_dir.as_deref(),
+            hdr,
+        )
+        .map_err(communication)?;
 
         let args = self.build_launch_args();
 
@@ -145,8 +144,8 @@ impl ObsBackend {
             .map_err(|e| BackendError::LaunchFailed(e.to_string()))?;
 
         self.obs_child = Some(child);
-        self.applied_video = (replay_sync.is_ok() && encoder_sync.is_ok())
-            .then(|| VideoSettings::from(&self.config));
+        self.applied_video =
+            uses_local_flare_profile(&self.config).then(|| VideoSettings::from(&self.config));
         Ok(())
     }
 
@@ -285,14 +284,18 @@ impl ObsBackend {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VideoSettings {
-    bitrate: u32,
+    fps: u32,
+    preset: Option<AmdPreset>,
+    cqp: u32,
     seconds: u32,
 }
 
 impl From<&ObsConfig> for VideoSettings {
     fn from(config: &ObsConfig) -> Self {
         Self {
-            bitrate: config.video_bitrate_kbps,
+            fps: validated_fps(config.video_fps),
+            preset: config.amd_preset,
+            cqp: clamp_video_cqp(config.video_cqp),
             seconds: clamp_replay_buffer_seconds(config.replay_buffer_seconds),
         }
     }
@@ -330,37 +333,133 @@ async fn apply_live_video(
         .status()
         .await
         .map_err(communication)?;
-    let ram_mb = recommended_replay_buffer_ram_mb(settings.seconds, settings.bitrate);
-    sync_encoder_file(encoder_file, settings.bitrate).map_err(communication)?;
-    for (name, value) in [("RecRBTime", settings.seconds), ("RecRBSize", ram_mb)] {
-        client
+    let old_video = client
+        .config()
+        .video_settings()
+        .await
+        .map_err(communication)?;
+    let fps_changed = !rate_matches(&old_video, settings.fps, 1);
+    if fps_changed {
+        check_idle_profile(client).await?;
+    }
+    let ram_mb = recommended_replay_buffer_ram_mb(settings.seconds, settings.cqp, settings.fps);
+    let parameter = |name| async move {
+        let p = client
             .profiles()
-            .set_parameter(SetParameter {
-                category: "AdvOut",
-                name,
-                value: Some(&value.to_string()),
-            })
+            .parameter("AdvOut", name)
             .await
             .map_err(communication)?;
+        p.value
+            .or(p.default_value)
+            .ok_or_else(|| communication(format!("Missing OBS {name}")))
+    };
+    let id = parameter("RecEncoder").await?;
+    let params = [
+        (
+            "RecRBTime",
+            parameter("RecRBTime").await?,
+            settings.seconds.to_string(),
+        ),
+        (
+            "RecRBSize",
+            parameter("RecRBSize").await?,
+            ram_mb.to_string(),
+        ),
+    ];
+    let old_encoder = std::fs::read(encoder_file).map_err(communication)?;
+    let encoder_changed = sync_encoder_file(encoder_file, &id, settings.cqp, settings.preset, true)
+        .map_err(communication)?;
+    let changed = fps_changed || encoder_changed || params.iter().any(|(_, old, new)| old != new);
+    if !changed {
+        return Ok(VideoUpdate::Current);
     }
-    if was_active {
-        // A recording could have started externally during the profile writes.
-        if client
-            .recording()
-            .status()
-            .await
-            .map_err(communication)?
-            .active
-        {
-            return Ok(VideoUpdate::AfterRecording);
+    let mut paused = false;
+    let mut attempted_rate = false;
+    let result = async {
+        if was_active {
+            if client
+                .recording()
+                .status()
+                .await
+                .map_err(communication)?
+                .active
+            {
+                return Ok(VideoUpdate::AfterRecording);
+            }
+            pause_replay(client).await?;
+            paused = true;
         }
-        restart_active_replay(client).await?;
+        if fps_changed {
+            check_idle_profile(client).await?;
+            attempted_rate = true;
+            set_rate(client, settings.fps, 1).await?;
+        }
+        for (name, old, new) in &params {
+            if old != new {
+                set_output_parameter(client, name, new).await?;
+            }
+        }
+        if was_active {
+            start_replay_verified(client).await?;
+        }
+        Ok::<_, BackendError>(VideoUpdate::Current)
+    }
+    .await;
+    if !matches!(result, Ok(VideoUpdate::Current)) {
+        // Attempt each recovery independently. A rejected rate request must
+        // not prevent us from resuming an otherwise healthy replay buffer.
+        let mut failures = Vec::new();
+        if encoder_changed && let Err(err) = replace_encoder_file(encoder_file, &old_encoder) {
+            failures.push(format!("encoder settings ({err})"));
+        }
+        if result.is_err()
+            && client
+                .profiles()
+                .current()
+                .await
+                .is_ok_and(|p| p == profile)
+        {
+            if attempted_rate
+                && check_idle_profile(client).await.is_ok()
+                && !client.config().video_settings().await.is_ok_and(|v| {
+                    rate_matches(&v, old_video.fps_numerator, old_video.fps_denominator)
+                })
+                && let Err(err) =
+                    set_rate(client, old_video.fps_numerator, old_video.fps_denominator).await
+            {
+                failures.push(format!("frame rate ({err})"));
+            }
+            if paused || !was_active {
+                for (name, old, new) in &params {
+                    if old != new
+                        && let Err(err) = set_output_parameter(client, name, old).await
+                    {
+                        failures.push(format!("{name} ({err})"));
+                    }
+                }
+            }
+            if was_active
+                && matches!(client.replay_buffer().status().await, Ok(false))
+                && let Err(err) = start_replay_verified(client).await
+            {
+                failures.push(format!("replay buffer ({err})"));
+            }
+        }
+        if !failures.is_empty() {
+            warn!(?result, ?failures, "OBS video settings recovery incomplete");
+            return Err(communication(format!(
+                "Video change failed. Could not restore {}.",
+                failures.join(", ")
+            )));
+        }
+        return result;
     }
     info!(
-        bitrate_kbps = settings.bitrate,
+        fps = settings.fps,
+        cqp = settings.cqp,
         replay_seconds = settings.seconds,
         ram_cap_mb = ram_mb,
-        restarted_buffer = was_active,
+        restarted_buffer = was_active && changed,
         "Applied OBS video settings"
     );
     Ok(VideoUpdate::Current)
@@ -395,34 +494,78 @@ async fn pause_replay(client: &Client) -> Result<(), BackendError> {
     Ok(())
 }
 
-async fn restart_active_replay(client: &Client) -> Result<(), BackendError> {
-    pause_replay(client).await?;
-    // Retry StartReplayBuffer and verify OBS actually entered the active state
-    // (OBS can silently drop a StartReplayBuffer sent right on the Stopping edge).
-    let mut restarted = false;
+fn rate_matches(video: &obws::responses::config::VideoSettings, num: u32, den: u32) -> bool {
+    video.fps_denominator != 0
+        && den != 0
+        && u64::from(video.fps_numerator) * u64::from(den)
+            == u64::from(num) * u64::from(video.fps_denominator)
+}
+
+async fn set_rate(client: &Client, num: u32, den: u32) -> Result<(), BackendError> {
+    client
+        .config()
+        .set_video_settings(obws::requests::config::SetVideoSettings {
+            fps_numerator: Some(num),
+            fps_denominator: Some(den),
+            ..Default::default()
+        })
+        .await
+        .map_err(communication)?;
+    for _ in 0..20 {
+        let video = client
+            .config()
+            .video_settings()
+            .await
+            .map_err(communication)?;
+        if rate_matches(&video, num, den) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(communication(
+        "OBS did not confirm the requested frame rate",
+    ))
+}
+
+async fn set_output_parameter(
+    client: &Client,
+    name: &str,
+    value: &str,
+) -> Result<(), BackendError> {
+    client
+        .profiles()
+        .set_parameter(SetParameter {
+            category: "AdvOut",
+            name,
+            value: Some(value),
+        })
+        .await
+        .map_err(communication)
+}
+
+/// A successful WebSocket response only acknowledges the request. Creating
+/// the 10-bit encoder on a fresh OBS instance can take several hundred ms.
+async fn start_replay_verified(client: &Client) -> Result<(), BackendError> {
     let mut last_err = None;
-    for _ in 0..6 {
-        match client.replay_buffer().start().await {
-            Ok(()) => {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if client.replay_buffer().status().await.unwrap_or(false) {
-                    restarted = true;
-                    break;
-                }
-            }
-            Err(err) => {
-                last_err = Some(err.to_string());
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
+    for attempt in 0..12 {
+        if attempt % 4 == 0 {
+            last_err = client.replay_buffer().start().await.err();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if client
+            .replay_buffer()
+            .status()
+            .await
+            .map_err(communication)?
+        {
+            return Ok(());
         }
     }
-    if !restarted {
-        let detail = last_err.unwrap_or_else(|| {
-            "OBS accepted StartReplayBuffer but replay buffer did not become active".to_string()
-        });
-        return Err(BackendError::Communication(detail));
-    }
-    Ok(())
+    Err(communication(
+        last_err.map(|e| e.to_string()).unwrap_or_else(|| {
+            "OBS accepted the replay request but the buffer did not become active.".into()
+        }),
+    ))
 }
 
 fn is_non_transient_ws_error(err: &obws::error::Error) -> bool {
@@ -456,7 +599,7 @@ async fn check_idle_profile(client: &Client) -> Result<(), BackendError> {
             .active
     {
         return Err(communication(
-            "OBS has another active output or profile. Color switch deferred.",
+            "OBS has another active output or profile. Video change deferred.",
         ));
     }
     Ok(())
@@ -480,11 +623,56 @@ async fn profile_hdr(client: &Client) -> Option<bool> {
     )
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CaptureHealth {
+    pub stats: obws::responses::general::Stats,
+    pub video: obws::responses::config::VideoSettings,
+    pub encoder: Option<String>,
+    pub cqp: Option<u32>,
+    pub replay_limit_mb: Option<u32>,
+    pub source: Option<String>,
+    pub hdr: Option<bool>,
+}
+
+impl CaptureHealth {
+    async fn read(client: &Client, cqp: Option<u32>) -> anyhow::Result<Self> {
+        let stats = client.general().stats().await?;
+        let video = client.config().video_settings().await?;
+        let profiles = client.profiles();
+        let managed = profiles.current().await? == "FlareCapture";
+        let mut health = Self {
+            stats,
+            video,
+            hdr: profile_hdr(client).await,
+            ..Default::default()
+        };
+        if managed {
+            health.source = capture::source(client).await.ok();
+            health.encoder = profiles
+                .parameter("AdvOut", "RecEncoder")
+                .await
+                .ok()
+                .and_then(|p| p.value);
+            health.replay_limit_mb = profiles
+                .parameter("AdvOut", "RecRBSize")
+                .await
+                .ok()
+                .and_then(|p| p.value?.parse().ok());
+            health.cqp = cqp;
+        }
+        Ok(health)
+    }
+}
+
 #[async_trait]
 impl CaptureBackend for ObsBackend {
     async fn start(&mut self) -> Result<(), BackendError> {
         sound::prepare_capture();
         self.intentional_stop.store(false, Ordering::SeqCst);
+        self.applied_video = None;
+        if let Some((_, task)) = self.game_capture.take() {
+            task.abort();
+        }
         self.set_status(BackendStatus::Connecting).await;
 
         // 1. Try attaching to an already-running OBS instance first
@@ -567,7 +755,24 @@ impl CaptureBackend for ObsBackend {
         info!(hdr = ?self.video_hdr, "Connected OBS video color mode");
 
         // Configure the mix before the very first replay frame.
-        if super::obs_setup::uses_local_flare_profile(&self.config) {
+        if uses_local_flare_profile(&self.config) {
+            match capture::configure(
+                &client,
+                self.config.capture_method,
+                self.video_hdr == Some(true),
+            )
+            .await
+            {
+                Ok(Some(pair)) => match pair.watch(client.clone()) {
+                    Ok(task) => self.game_capture = Some((pair, task)),
+                    Err(err) => {
+                        let _ = pair.restore(&client).await;
+                        warn!(%err, "Game capture unavailable");
+                    }
+                },
+                Ok(None) => (),
+                Err(err) => warn!(%err, "Could not apply capture method"),
+            }
             match obs_audio::configure(&client).await {
                 Ok(()) => {
                     info!("OBS is excluding Flare notification audio");
@@ -590,7 +795,7 @@ impl CaptureBackend for ObsBackend {
 
         // Ensure replay buffer starts if configured
         let replay_active = if self.config.auto_start_replay_buffer && !replay_active {
-            match client.replay_buffer().start().await {
+            match start_replay_verified(&client).await {
                 Ok(()) => true,
                 Err(err) => {
                     warn!(error = %err, "Could not auto-start OBS replay buffer");
@@ -615,6 +820,10 @@ impl CaptureBackend for ObsBackend {
     async fn stop(&mut self) -> Result<Option<PathBuf>, BackendError> {
         self.intentional_stop.store(true, Ordering::SeqCst);
         self.video_hdr = None;
+        let game = self.game_capture.take().map(|(pair, task)| {
+            task.abort();
+            pair
+        });
         let mut stopped_recording_path = None;
         if let Some(client) = self.client.write().await.take() {
             if let Ok(rec) = client.recording().status().await
@@ -642,6 +851,9 @@ impl CaptureBackend for ObsBackend {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if let Some(pair) = game {
+                let _ = pair.restore(&client).await;
             }
         }
 
@@ -671,31 +883,29 @@ impl CaptureBackend for ObsBackend {
         self.config = cfg.backend.obs.clone();
         self.output_dir = Some(cfg.output_dir.clone());
 
-        if out_changed {
-            if let Err(err) = sync_flare_profile_rec_path(&self.config.profile, &cfg.output_dir) {
-                warn!(error = %err, "Failed to sync FlareCapture RecFilePath after output_dir change");
+        // The launch path handles offline settings. While connected OBS owns
+        // basic.ini, so update the running profile through the WebSocket only.
+        if out_changed
+            && uses_local_flare_profile(&self.config)
+            && let Some(client) = self.client.read().await.clone()
+            && client
+                .profiles()
+                .current()
+                .await
+                .is_ok_and(|name| name == self.config.profile)
+            && client
+                .scene_collections()
+                .current()
+                .await
+                .is_ok_and(|name| name == self.config.collection)
+        {
+            let updated = async {
+                let path = profile::staging_path(&cfg.output_dir).map_err(communication)?;
+                set_output_parameter(&client, "RecFilePath", &path).await
             }
-            // If connected to our isolated FlareCapture profile, also update OBS's live RecFilePath
-            if let Some(client) = self.client.read().await.clone()
-                && let Ok(current) = client.profiles().current().await
-                && current == self.config.profile
-            {
-                let staging = cfg
-                    .output_dir
-                    .join("_staging")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if let Err(err) = client
-                    .profiles()
-                    .set_parameter(SetParameter {
-                        category: "AdvOut",
-                        name: "RecFilePath",
-                        value: Some(&staging),
-                    })
-                    .await
-                {
-                    warn!(error = %err, "Failed to live-update OBS RecFilePath");
-                }
+            .await;
+            if let Err(err) = updated {
+                warn!(error=%err,"Failed to update live OBS staging path");
             }
         }
     }
@@ -707,13 +917,9 @@ impl CaptureBackend for ObsBackend {
                 .replay_buffer()
                 .start()
                 .await
-                .map_err(|e| BackendError::Communication(e.to_string()))?;
+                .map_err(communication)?;
         } else {
-            client
-                .replay_buffer()
-                .stop()
-                .await
-                .map_err(|e| BackendError::Communication(e.to_string()))?;
+            client.replay_buffer().stop().await.map_err(communication)?;
         }
         Ok(())
     }
@@ -726,6 +932,11 @@ impl CaptureBackend for ObsBackend {
         let Some(client) = self.client.read().await.clone() else {
             return Ok(VideoUpdate::OnConnect);
         };
+        if !uses_local_flare_profile(&self.config) {
+            return Err(communication(
+                "Video settings require the local FlareCapture profile.",
+            ));
+        }
         let encoder_file = obs_config_dir()
             .map_err(communication)?
             .join("basic")
@@ -743,46 +954,33 @@ impl CaptureBackend for ObsBackend {
 
     async fn save_replay(&mut self) -> Result<(), BackendError> {
         let client = self.require_client().await?;
-        client
-            .replay_buffer()
-            .save()
-            .await
-            .map_err(|e| BackendError::Communication(e.to_string()))?;
+        client.replay_buffer().save().await.map_err(communication)?;
         Ok(())
     }
 
     async fn start_recording(&mut self) -> Result<(), BackendError> {
         let client = self.require_client().await?;
-        client
-            .recording()
-            .start()
-            .await
-            .map_err(|e| BackendError::Communication(e.to_string()))?;
+        client.recording().start().await.map_err(communication)?;
         Ok(())
     }
 
     async fn stop_recording(&mut self) -> Result<(), BackendError> {
         let client = self.require_client().await?;
-        client
-            .recording()
-            .stop()
-            .await
-            .map_err(|e| BackendError::Communication(e.to_string()))?;
+        client.recording().stop().await.map_err(communication)?;
         Ok(())
     }
 
     async fn take_screenshot(&mut self, target_path: &Path) -> Result<PathBuf, BackendError> {
         let client = self.require_client().await?;
         if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| BackendError::Communication(e.to_string()))?;
+            std::fs::create_dir_all(parent).map_err(communication)?;
         }
 
         let scene = client
             .scenes()
             .current_program_scene()
             .await
-            .map_err(|e| BackendError::Communication(e.to_string()))?;
+            .map_err(communication)?;
 
         client
             .sources()
@@ -795,9 +993,24 @@ impl CaptureBackend for ObsBackend {
                 file_path: target_path,
             })
             .await
-            .map_err(|e| BackendError::Communication(e.to_string()))?;
+            .map_err(communication)?;
 
         Ok(target_path.to_path_buf())
+    }
+
+    fn health_request(&self) -> futures_util::future::BoxFuture<'static, Option<CaptureHealth>> {
+        let clients = self.client.clone();
+        let cqp = self.applied_video.map(|v| v.cqp);
+        Box::pin(async move {
+            let client = clients.read().await.clone()?;
+            let health = CaptureHealth::read(&client, cqp).await.ok()?;
+            clients
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&client, c))
+                .then_some(health)
+        })
     }
 
     fn video_hdr(&self) -> Option<bool> {
@@ -810,7 +1023,7 @@ impl CaptureBackend for ObsBackend {
         }
         if !self.config.auto_launch
             || !self.config.stop_obs_on_exit
-            || !super::obs_setup::uses_local_flare_profile(&self.config)
+            || !uses_local_flare_profile(&self.config)
             || !matches!(self.obs_child.as_mut().map(Child::try_wait), Some(Ok(None)))
         {
             return Err(communication(
@@ -923,6 +1136,9 @@ unsafe extern "system" fn request_obs_close(hwnd: HWND, lparam: LPARAM) -> BOOL 
 }
 
 #[cfg(test)]
+mod replay_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -930,7 +1146,7 @@ mod tests {
     #[ignore = "read-only check against an idle local FlareCapture OBS session"]
     async fn live_obs_color_status() {
         let cfg = Config::load_or_create().unwrap().backend.obs;
-        assert!(super::super::obs_setup::uses_local_flare_profile(&cfg));
+        assert!(uses_local_flare_profile(&cfg));
         let backend = ObsBackend::new(cfg);
         let client = backend.connect_ws().await.unwrap();
         let hdr = profile_hdr(&client).await.expect("known OBS color mode");
@@ -961,8 +1177,9 @@ mod tests {
     async fn standby_queues_latest_video_settings_and_cancels_if_reverted() {
         let cfg = ObsConfig::default();
         let mut backend = ObsBackend::new(cfg.clone());
-        for kbps in [9_808, 39_808] {
-            backend.config.video_bitrate_kbps = kbps;
+        backend.applied_video = Some(VideoSettings::from(&cfg));
+        for cqp in [22, 18] {
+            backend.config.video_cqp = cqp;
             assert_eq!(
                 backend.apply_video_settings().await.unwrap(),
                 VideoUpdate::OnConnect

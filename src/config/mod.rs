@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use directories::{ProjectDirs, UserDirs};
@@ -27,28 +27,74 @@ pub fn format_replay_duration(seconds: u32) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AmdPreset {
+    Quality,
+    Balanced,
+}
+
+pub const VIDEO_FRAME_RATES: [u32; 4] = [30, 60, 90, 120];
+
+pub fn validated_fps(value: u32) -> u32 {
+    if VIDEO_FRAME_RATES.contains(&value) {
+        value
+    } else {
+        60
+    }
+}
+
 pub const AUDIO_KBPS: u32 = 192;
-pub const VIDEO_PRESETS_MB: [u32; 3] = [75, 150, 300];
+pub const VIDEO_PRESETS: [(&str, u32); 4] = [
+    ("Efficient", 22),
+    ("Balanced", 20),
+    ("High", 18),
+    ("Ultra", 16),
+];
 
-/// Decimal MB/min for one video stream and Flare's single AAC track.
-pub const fn video_kbps_for_target(mb_per_min: u32) -> u32 {
-    mb_per_min * 8_000 / 60 - AUDIO_KBPS
+pub fn clamp_video_cqp(value: u32) -> u32 {
+    value.clamp(1, 51)
 }
 
-pub fn estimated_video_mb(video_kbps: u32, seconds: u32) -> f64 {
-    (f64::from(video_kbps) + f64::from(AUDIO_KBPS)) * f64::from(seconds) / 8_000.0
-}
-
-pub fn peak_video_kbps(video_kbps: u32) -> u32 {
-    (video_kbps.saturating_mul(3) / 2).min(120_000)
-}
-
-/// Allow peak VBR plus audio for the full replay, a keyframe interval and 64 MB of headroom.
-pub fn recommended_replay_buffer_ram_mb(seconds: u32, video_kbps: u32) -> u32 {
+/// CQP has no peak bitrate. Budget for bursts, audio, a two-second GOP and
+/// headroom. This is a ceiling on compressed history, not an allocation.
+fn replay_budget_mb(seconds: u32, cqp: u32, fps: u32) -> u32 {
+    let video_mbps = match cqp {
+        0..=15 => 192,
+        16..=17 => 128,
+        18..=19 => 96,
+        20..=21 => 80,
+        _ => 64,
+    };
+    // Keep the existing burst margin at 30/60. High-rate capture gets
+    // proportionally more room for video, with the same physical RAM limit.
+    let video_mbps = video_mbps * validated_fps(fps).max(60) / 60;
     let duration = clamp_replay_buffer_seconds(seconds) + 2;
-    let peak = peak_video_kbps(video_kbps) + AUDIO_KBPS;
-    let mb = (peak * duration).div_ceil(8_000) + 64;
-    (mb.div_ceil(64) * 64).clamp(128, 8192)
+    let mb = ((video_mbps * 1000 + AUDIO_KBPS) * duration).div_ceil(8000) + 64;
+    mb.div_ceil(64) * 64
+}
+
+fn replay_limit_mb(total_mb: u64) -> u32 {
+    ((total_mb / 8 / 64 * 64).clamp(128, 8192)) as u32
+}
+
+pub fn recommended_replay_buffer_ram_mb(seconds: u32, cqp: u32, fps: u32) -> u32 {
+    use std::sync::OnceLock;
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    let limit = LIMIT.get_or_init(|| {
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The structure is writable and reports its exact size.
+        if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
+            replay_limit_mb(memory.ullTotalPhys / (1024 * 1024))
+        } else {
+            1024
+        }
+    });
+    replay_budget_mb(seconds, cqp, fps).min(*limit)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -185,6 +231,15 @@ pub struct BackendConfig {
     pub obs: ObsConfig,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMethod {
+    #[default]
+    Windows,
+    Dxgi,
+    Game,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ObsConfig {
@@ -208,8 +263,12 @@ pub struct ObsConfig {
     pub stop_obs_on_exit: bool,
     /// Expected replay buffer duration in seconds (15s–15m, synced live to OBS profile).
     pub replay_buffer_seconds: u32,
-    /// VBR video target excluding audio. Existing custom bitrates remain valid.
-    pub video_bitrate_kbps: u32,
+    /// OBS quality value. Older bitrate-only configurations inherit Ultra.
+    pub video_cqp: u32,
+    pub video_fps: u32,
+    /// Leave existing OBS preset choices alone until explicitly selected.
+    pub amd_preset: Option<AmdPreset>,
+    pub capture_method: CaptureMethod,
     /// Automatically sync the isolated `FlareCapture` OBS profile between HDR (`P010` / `2100PQ`)
     /// and SDR (`NV12` / `709`) at launch and after a Windows HDR change once recording and replay saves finish.
     pub auto_match_display_hdr: bool,
@@ -313,7 +372,10 @@ impl Default for ObsConfig {
             auto_start_replay_buffer: true,
             stop_obs_on_exit: true,
             replay_buffer_seconds: 30,
-            video_bitrate_kbps: video_kbps_for_target(150),
+            video_cqp: 16,
+            video_fps: 60,
+            amd_preset: None,
+            capture_method: CaptureMethod::default(),
             auto_match_display_hdr: true,
             auto_reconnect: true,
         }
@@ -346,7 +408,7 @@ impl Config {
         Self::load_from(&path)
     }
 
-    pub fn load_from(path: &PathBuf) -> Result<Self> {
+    fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config at {}", path.display()))?;
         let mut cfg: Self = toml::from_str(&raw)
@@ -360,8 +422,8 @@ impl Config {
         self.notifications.volume = self.notifications.volume.min(100);
         self.backend.obs.replay_buffer_seconds =
             clamp_replay_buffer_seconds(self.backend.obs.replay_buffer_seconds);
-        self.backend.obs.video_bitrate_kbps =
-            self.backend.obs.video_bitrate_kbps.clamp(1000, 100_000);
+        self.backend.obs.video_fps = validated_fps(self.backend.obs.video_fps);
+        self.backend.obs.video_cqp = clamp_video_cqp(self.backend.obs.video_cqp);
         self.xbox_share.long_press_ms = self.xbox_share.long_press_ms.clamp(250, 1500);
         self.screenshots.quality = self.screenshots.quality.clamp(1, 100);
         self.screenshots.max_size_mb = self
@@ -371,7 +433,7 @@ impl Config {
         self.screenshots.speed = self.screenshots.speed.clamp(1, 10);
     }
 
-    pub fn save_to(&self, path: &PathBuf) -> Result<()> {
+    pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create config directory {}", parent.display())
@@ -414,7 +476,8 @@ mod tests {
         assert_eq!(parsed.screenshots.quality, 100);
         assert_eq!(parsed.screenshots.speed, 4);
         assert_eq!(parsed.screenshots.size_limit_bytes(), 8_000_000);
-        assert_eq!(parsed.backend.obs.video_bitrate_kbps, 19_808);
+        assert_eq!(parsed.backend.obs.video_cqp, 16);
+        assert_eq!(parsed.backend.obs.capture_method, CaptureMethod::Windows);
     }
 
     #[test]
@@ -459,27 +522,55 @@ capture_cursor = true
         assert_eq!(format_replay_duration(90), "1m 30s");
         assert_eq!(format_replay_duration(300), "5m");
         assert_eq!(format_replay_duration(900), "15m");
-        assert_eq!(recommended_replay_buffer_ram_mb(15, 9_808), 128);
-        assert_eq!(recommended_replay_buffer_ram_mb(30, 19_808), 192);
-        assert_eq!(recommended_replay_buffer_ram_mb(900, 39_808), 6848);
+        assert_eq!(replay_budget_mb(30, 16, 60), 640);
+        assert_eq!(replay_budget_mb(30, 16, 90), 896);
+        assert_eq!(replay_budget_mb(30, 16, 120), 1152);
+        assert_eq!(replay_limit_mb(16384), 2048);
+        assert_eq!(replay_limit_mb(131072), 8192);
+        for (_, cqp) in VIDEO_PRESETS {
+            let mut previous = 0;
+            for seconds in 15..=900 {
+                let cap = recommended_replay_buffer_ram_mb(seconds, cqp, 120);
+                assert!((128..=8192).contains(&cap));
+                assert!(cap >= previous);
+                previous = cap;
+            }
+        }
+        assert!(replay_budget_mb(60, 16, 60) > replay_budget_mb(60, 22, 60));
     }
 
     #[test]
-    fn presets_budget_for_audio_and_roundtrip_through_existing_bitrate_field() {
-        for ((mb, kbps), ram) in VIDEO_PRESETS_MB
-            .into_iter()
-            .zip([9_808, 19_808, 39_808])
-            .zip([192, 320, 576])
-        {
-            assert_eq!(video_kbps_for_target(mb), kbps);
-            assert_eq!(estimated_video_mb(kbps, 60), f64::from(mb));
-            assert_eq!(estimated_video_mb(kbps, 90), f64::from(mb) * 1.5);
-            assert_eq!(recommended_replay_buffer_ram_mb(60, kbps), ram);
-            let mut config = Config::default();
-            config.backend.obs.video_bitrate_kbps = kbps;
-            let mut parsed: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-            parsed.normalize();
-            assert_eq!(parsed.backend.obs.video_bitrate_kbps, kbps);
+    fn frame_rates_roundtrip_and_default_safely() {
+        let mut config: Config = toml::from_str("[backend.obs]").unwrap();
+        assert_eq!(config.backend.obs.video_fps, 60);
+        for fps in [30, 60, 90, 120, 0, 119, u32::MAX] {
+            config.backend.obs.video_fps = fps;
+            config.normalize();
+            let parsed: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(
+                parsed.backend.obs.video_fps,
+                if matches!(fps, 30 | 60 | 90 | 120) {
+                    fps
+                } else {
+                    60
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_size_presets_and_roundtrip_quality() {
+        let raw = "[backend.obs]\nvideo_bitrate_kbps = 9808\nreplay_buffer_seconds = 90";
+        let mut cfg: Config = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.backend.obs.video_cqp, 16);
+        assert_eq!(cfg.backend.obs.replay_buffer_seconds, 90);
+        for q in [0, 1, 16, 17, 18, 20, 22, 51, u32::MAX] {
+            cfg.backend.obs.video_cqp = q;
+            cfg.normalize();
+            let text = toml::to_string(&cfg).unwrap();
+            assert!(!text.contains("video_bitrate_kbps"));
+            let parsed: Config = toml::from_str(&text).unwrap();
+            assert_eq!(parsed.backend.obs.video_cqp, q.clamp(1, 51));
         }
     }
 }

@@ -6,6 +6,8 @@
 //! - If `obs-websocket` is already enabled, preserves the user's port & password and syncs them
 //!   into Flare's `config.toml`; otherwise enables local WebSocket v5 with a generated password.
 
+pub(super) mod profile;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,12 +27,12 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 
 use super::obs_audio_install;
 use crate::config::{
-    AUDIO_KBPS, Config, ObsConfig, clamp_replay_buffer_seconds, estimated_video_mb,
-    peak_video_kbps, recommended_replay_buffer_ram_mb,
+    AUDIO_KBPS, AmdPreset, Config, ObsConfig, clamp_replay_buffer_seconds, clamp_video_cqp,
+    recommended_replay_buffer_ram_mb, validated_fps,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GpuVendor {
+pub(super) enum GpuVendor {
     Amd,
     Nvidia,
     Intel,
@@ -47,8 +49,6 @@ pub struct RecommendedEncoder {
 #[derive(Debug, Clone)]
 pub struct DetectedHardware {
     pub gpu_name: String,
-    #[allow(dead_code)]
-    pub gpu_vendor: GpuVendor,
     pub encoder: RecommendedEncoder,
     pub display_width: u32,
     pub display_height: u32,
@@ -66,7 +66,8 @@ pub struct SetupPlan {
     pub output_dir: PathBuf,
     pub staging_dir: PathBuf,
     pub replay_buffer_seconds: u32,
-    pub video_bitrate_kbps: u32,
+    pub video_cqp: u32,
+    pub video_fps: u32,
     pub ws_existing_enabled: bool,
     pub ws_port: u16,
     pub obs_currently_running: bool,
@@ -103,7 +104,7 @@ pub fn locate_obs_executable(configured: &Path) -> PathBuf {
     configured.to_path_buf()
 }
 
-pub(super) fn uses_local_flare_profile(obs_cfg: &ObsConfig) -> bool {
+pub(crate) fn uses_local_flare_profile(obs_cfg: &ObsConfig) -> bool {
     obs_cfg.profile == "FlareCapture"
         && obs_cfg.collection == "FlareCapture"
         && matches!(obs_cfg.ws_host.as_str(), "127.0.0.1" | "localhost" | "::1")
@@ -160,8 +161,8 @@ pub fn check_setup_status(obs_cfg: &ObsConfig) -> Result<SetupStatus> {
 pub fn build_setup_plan(cfg: &Config) -> Result<SetupPlan> {
     let obs_dir = obs_config_dir()?;
     let (gpu_vendor, gpu_name) = detect_primary_gpu();
-    let video_bitrate_kbps = cfg.backend.obs.video_bitrate_kbps.clamp(1000, 100_000);
-    let encoder = choose_encoder(gpu_vendor, &gpu_name, video_bitrate_kbps);
+    let video_cqp = clamp_video_cqp(cfg.backend.obs.video_cqp);
+    let encoder = choose_encoder(gpu_vendor, &gpu_name, video_cqp, cfg.backend.obs.amd_preset);
     let (display_width, display_height, display_hz) = detect_primary_display();
     let monitor_id = crate::backend::native_still::display::query_primary_monitor_device_path();
 
@@ -192,7 +193,6 @@ pub fn build_setup_plan(cfg: &Config) -> Result<SetupPlan> {
     Ok(SetupPlan {
         hardware: DetectedHardware {
             gpu_name,
-            gpu_vendor,
             encoder,
             display_width,
             display_height,
@@ -206,7 +206,8 @@ pub fn build_setup_plan(cfg: &Config) -> Result<SetupPlan> {
         output_dir: cfg.output_dir.clone(),
         staging_dir,
         replay_buffer_seconds: cfg.backend.obs.replay_buffer_seconds,
-        video_bitrate_kbps,
+        video_cqp,
+        video_fps: validated_fps(cfg.backend.obs.video_fps),
         ws_existing_enabled,
         ws_port,
         obs_currently_running: is_obs_running(),
@@ -238,16 +239,17 @@ pub fn setup_summary(plan: &SetupPlan) -> Vec<(String, String)> {
         (
             "Encoder".into(),
             format!(
-                "{} · {:.0} MB/min",
+                "{} · {} {}",
                 hw.encoder.display_name,
-                estimated_video_mb(plan.video_bitrate_kbps, 60)
+                quality_mode(hw.encoder.obs_encoder_id),
+                plan.video_cqp
             ),
         ),
         (
             "Display".into(),
             format!(
-                "{} × {} at {} Hz · 60 FPS capture",
-                hw.display_width, hw.display_height, hw.display_hz
+                "{} × {} at {} Hz · {} FPS capture",
+                hw.display_width, hw.display_height, hw.display_hz, plan.video_fps
             ),
         ),
         (
@@ -370,334 +372,6 @@ pub fn apply_obs_setup(plan: &SetupPlan, obs_cfg: &mut ObsConfig) -> Result<()> 
     Ok(())
 }
 
-/// Patches `[Video]` `ColorFormat` and `ColorSpace` inside an isolated `FlareCapture` `basic.ini`
-/// to match Windows HDR (`P010` / `2100PQ`) or SDR (`NV12` / `709`) without altering other settings.
-/// Inserts missing keys if OBS stripped defaults on exit. Returns `(patched_contents, changed)`.
-pub fn patch_basic_ini_color_mode(raw: &str, hdr: bool) -> (String, bool) {
-    let (target_format, target_space) = if hdr {
-        ("P010", "2100PQ")
-    } else {
-        ("NV12", "709")
-    };
-
-    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let trailing_newline = raw.ends_with('\n');
-    let mut in_video = false;
-    let mut saw_video = false;
-    let mut saw_format = false;
-    let mut saw_space = false;
-    let mut changed = false;
-    let mut out_lines: Vec<String> = Vec::new();
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_video {
-                if !saw_format {
-                    out_lines.push(format!("ColorFormat={target_format}"));
-                    saw_format = true;
-                    changed = true;
-                }
-                if !saw_space {
-                    out_lines.push(format!("ColorSpace={target_space}"));
-                    saw_space = true;
-                    changed = true;
-                }
-            }
-            in_video = trimmed.eq_ignore_ascii_case("[Video]");
-            if in_video {
-                saw_video = true;
-            }
-            out_lines.push(line.to_string());
-            continue;
-        }
-
-        if in_video {
-            if let Some(val) = trimmed.strip_prefix("ColorFormat=") {
-                saw_format = true;
-                if val.trim() != target_format {
-                    changed = true;
-                }
-                out_lines.push(format!("ColorFormat={target_format}"));
-                continue;
-            }
-            if let Some(val) = trimmed.strip_prefix("ColorSpace=") {
-                saw_space = true;
-                if val.trim() != target_space {
-                    changed = true;
-                }
-                out_lines.push(format!("ColorSpace={target_space}"));
-                continue;
-            }
-        }
-
-        out_lines.push(line.to_string());
-    }
-
-    if in_video {
-        if !saw_format {
-            out_lines.push(format!("ColorFormat={target_format}"));
-            changed = true;
-        }
-        if !saw_space {
-            out_lines.push(format!("ColorSpace={target_space}"));
-            changed = true;
-        }
-    } else if !saw_video {
-        out_lines.push(String::new());
-        out_lines.push("[Video]".to_string());
-        out_lines.push(format!("ColorFormat={target_format}"));
-        out_lines.push(format!("ColorSpace={target_space}"));
-        changed = true;
-    }
-
-    let mut joined = out_lines.join(line_ending);
-    if trailing_newline {
-        joined.push_str(line_ending);
-    }
-    (joined, changed)
-}
-
-/// Syncs ONLY the isolated `FlareCapture` profile's `basic.ini` color mode (`P010`/`2100PQ` vs
-/// `NV12`/`709`) to match the current display HDR state before launching OBS.
-pub fn sync_flare_profile_color_mode(profile_name: &str, hdr: bool) -> Result<bool> {
-    let obs_dir = obs_config_dir()?;
-    let ini_path = obs_dir
-        .join("basic")
-        .join("profiles")
-        .join(profile_name)
-        .join("basic.ini");
-    if !ini_path.exists() {
-        return Ok(false);
-    }
-
-    let raw = fs::read_to_string(&ini_path)
-        .with_context(|| format!("failed to read {}", ini_path.display()))?;
-    let (patched, changed) = patch_basic_ini_color_mode(&raw, hdr);
-    if changed {
-        fs::write(&ini_path, patched)
-            .with_context(|| format!("failed to update {}", ini_path.display()))?;
-        info!(
-            profile = profile_name,
-            mode = if hdr {
-                "HDR (P010 / 2100PQ)"
-            } else {
-                "SDR (NV12 / 709)"
-            },
-            "Synced isolated FlareCapture OBS profile color space to display"
-        );
-    }
-    Ok(changed)
-}
-
-/// Patches `[AdvOut]` `RecRBTime` and `RecRBSize` inside an isolated `FlareCapture` `basic.ini`
-/// without modifying any other section or key. Inserts missing keys if absent.
-pub fn patch_basic_ini_replay_buffer(raw: &str, seconds: u32, max_ram_mb: u32) -> (String, bool) {
-    let clamped_secs = clamp_replay_buffer_seconds(seconds);
-    let target_time = clamped_secs.to_string();
-    let target_size = max_ram_mb.to_string();
-
-    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let trailing_newline = raw.ends_with('\n');
-    let mut in_adv_out = false;
-    let mut saw_adv_out = false;
-    let mut saw_time = false;
-    let mut saw_size = false;
-    let mut changed = false;
-    let mut out_lines: Vec<String> = Vec::new();
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_adv_out {
-                if !saw_time {
-                    out_lines.push(format!("RecRBTime={target_time}"));
-                    saw_time = true;
-                    changed = true;
-                }
-                if !saw_size {
-                    out_lines.push(format!("RecRBSize={target_size}"));
-                    saw_size = true;
-                    changed = true;
-                }
-            }
-            in_adv_out = trimmed.eq_ignore_ascii_case("[AdvOut]");
-            if in_adv_out {
-                saw_adv_out = true;
-            }
-            out_lines.push(line.to_string());
-            continue;
-        }
-
-        if in_adv_out {
-            if let Some(val) = trimmed.strip_prefix("RecRBTime=") {
-                saw_time = true;
-                if val.trim() != target_time {
-                    changed = true;
-                }
-                out_lines.push(format!("RecRBTime={target_time}"));
-                continue;
-            }
-            if let Some(val) = trimmed.strip_prefix("RecRBSize=") {
-                saw_size = true;
-                if val.trim() != target_size {
-                    changed = true;
-                }
-                out_lines.push(format!("RecRBSize={target_size}"));
-                continue;
-            }
-        }
-
-        out_lines.push(line.to_string());
-    }
-
-    if in_adv_out {
-        if !saw_time {
-            out_lines.push(format!("RecRBTime={target_time}"));
-            changed = true;
-        }
-        if !saw_size {
-            out_lines.push(format!("RecRBSize={target_size}"));
-            changed = true;
-        }
-    } else if !saw_adv_out {
-        out_lines.push(String::new());
-        out_lines.push("[AdvOut]".to_string());
-        out_lines.push(format!("RecRBTime={target_time}"));
-        out_lines.push(format!("RecRBSize={target_size}"));
-        changed = true;
-    }
-
-    let mut joined = out_lines.join(line_ending);
-    if trailing_newline {
-        joined.push_str(line_ending);
-    }
-    (joined, changed)
-}
-
-/// Patches `[AdvOut]` `RecFilePath` inside an isolated `FlareCapture` `basic.ini`.
-pub fn patch_basic_ini_rec_path(raw: &str, staging_dir: &Path) -> (String, bool) {
-    let target_path = staging_dir.to_string_lossy().replace('\\', "/");
-    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let trailing_newline = raw.ends_with('\n');
-    let mut in_adv_out = false;
-    let mut saw_adv_out = false;
-    let mut saw_key = false;
-    let mut changed = false;
-    let mut out_lines: Vec<String> = Vec::new();
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_adv_out && !saw_key {
-                out_lines.push(format!("RecFilePath={target_path}"));
-                saw_key = true;
-                changed = true;
-            }
-            in_adv_out = trimmed.eq_ignore_ascii_case("[AdvOut]");
-            if in_adv_out {
-                saw_adv_out = true;
-            }
-            out_lines.push(line.to_string());
-            continue;
-        }
-
-        if in_adv_out && let Some(val) = trimmed.strip_prefix("RecFilePath=") {
-            saw_key = true;
-            if val.trim() != target_path {
-                changed = true;
-            }
-            out_lines.push(format!("RecFilePath={target_path}"));
-            continue;
-        }
-
-        out_lines.push(line.to_string());
-    }
-
-    if in_adv_out && !saw_key {
-        out_lines.push(format!("RecFilePath={target_path}"));
-        changed = true;
-    } else if !saw_adv_out {
-        out_lines.push(String::new());
-        out_lines.push("[AdvOut]".to_string());
-        out_lines.push(format!("RecFilePath={target_path}"));
-        changed = true;
-    }
-
-    let mut joined = out_lines.join(line_ending);
-    if trailing_newline {
-        joined.push_str(line_ending);
-    }
-    (joined, changed)
-}
-
-/// Syncs ONLY the isolated `FlareCapture` profile's `RecFilePath` to `<output_dir>/_staging`
-/// and creates `_staging` so OBS always stages recordings/replays on the same volume.
-pub fn sync_flare_profile_rec_path(profile_name: &str, output_dir: &Path) -> Result<bool> {
-    let staging_dir = output_dir.join("_staging");
-    fs::create_dir_all(&staging_dir)
-        .with_context(|| format!("failed to create staging folder {}", staging_dir.display()))?;
-
-    let obs_dir = obs_config_dir()?;
-    let ini_path = obs_dir
-        .join("basic")
-        .join("profiles")
-        .join(profile_name)
-        .join("basic.ini");
-    if !ini_path.exists() {
-        return Ok(false);
-    }
-
-    let raw = fs::read_to_string(&ini_path)
-        .with_context(|| format!("failed to read {}", ini_path.display()))?;
-    let (patched, changed) = patch_basic_ini_rec_path(&raw, &staging_dir);
-    if changed {
-        fs::write(&ini_path, patched)
-            .with_context(|| format!("failed to update {}", ini_path.display()))?;
-        info!(
-            profile = profile_name,
-            staging = %staging_dir.display(),
-            "Synced isolated FlareCapture OBS RecFilePath"
-        );
-    }
-    Ok(changed)
-}
-
-/// Syncs ONLY the isolated `FlareCapture` profile's `basic.ini` replay buffer duration
-/// (`RecRBTime`) and scaled RAM ceiling (`RecRBSize`) for durations between 15s and 15m.
-pub fn sync_flare_profile_replay_buffer(
-    profile_name: &str,
-    seconds: u32,
-    bitrate_kbps: u32,
-) -> Result<bool> {
-    let obs_dir = obs_config_dir()?;
-    let ini_path = obs_dir
-        .join("basic")
-        .join("profiles")
-        .join(profile_name)
-        .join("basic.ini");
-    if !ini_path.exists() {
-        return Ok(false);
-    }
-
-    let clamped = clamp_replay_buffer_seconds(seconds);
-    let ram_mb = recommended_replay_buffer_ram_mb(clamped, bitrate_kbps);
-    let raw = fs::read_to_string(&ini_path)
-        .with_context(|| format!("failed to read {}", ini_path.display()))?;
-    let (patched, changed) = patch_basic_ini_replay_buffer(&raw, clamped, ram_mb);
-    if changed {
-        fs::write(&ini_path, patched)
-            .with_context(|| format!("failed to update {}", ini_path.display()))?;
-        info!(
-            profile = profile_name,
-            replay_seconds = clamped,
-            ram_cap_mb = ram_mb,
-            "Synced isolated FlareCapture OBS replay buffer duration"
-        );
-    }
-    Ok(changed)
-}
-
 /// Syncs existing OBS WebSocket port & password into `ObsConfig` if `FlareCapture` was already set up.
 pub fn sync_existing_websocket_credentials(obs_cfg: &mut ObsConfig) {
     let Ok(obs_dir) = obs_config_dir() else {
@@ -740,209 +414,171 @@ pub fn sync_existing_websocket_credentials(obs_cfg: &mut ObsConfig) {
     }
 }
 
-/// Selects the hardware encoder and applies the video-only VBR target.
-pub fn choose_encoder(vendor: GpuVendor, gpu_name: &str, bitrate_kbps: u32) -> RecommendedEncoder {
-    let bitrate = bitrate_kbps.clamp(1000, 100_000);
-    let max_bitrate = peak_video_kbps(bitrate);
+/// Use the same quality mapping for new profiles and existing installations.
+pub(super) fn choose_encoder(
+    vendor: GpuVendor,
+    gpu_name: &str,
+    cqp: u32,
+    preset: Option<AmdPreset>,
+) -> RecommendedEncoder {
     let upper = gpu_name.to_ascii_uppercase();
-    match vendor {
+    let has = |names: &[&str]| names.iter().any(|needle| upper.contains(needle));
+    let (id, name, mut settings) = match vendor {
         GpuVendor::Amd => {
-            let supports_av1 = [
+            let av1 = has(&[
                 "RX 9", "RX 8", "RX 7", "9060", "9070", "7600", "7700", "7800", "7900", "RDNA 4",
                 "RDNA 3",
-            ]
-            .iter()
-            .any(|needle| upper.contains(needle));
-
-            if supports_av1 {
-                RecommendedEncoder {
-                    obs_encoder_id: "av1_texture_amf",
-                    display_name: "AMD HW AV1",
-                    record_encoder_json: serde_json::to_string_pretty(&json!({
-                        "rate_control": "VBR",
-                        "bitrate": bitrate,
-                        "max_bitrate": max_bitrate,
-                        "keyint_sec": 2,
-                        "preset": "quality",
-                        "bf": 2,
-                        "profile": "main"
-                    }))
-                    .expect("valid json"),
-                }
+            ]);
+            let (id, name) = if av1 {
+                ("av1_texture_amf", "AMD HW AV1")
             } else {
-                RecommendedEncoder {
-                    obs_encoder_id: "h265_texture_amf",
-                    display_name: "AMD HW H.265 (HEVC)",
-                    record_encoder_json: serde_json::to_string_pretty(&json!({
-                        "rate_control": "VBR",
-                        "bitrate": bitrate,
-                        "max_bitrate": max_bitrate,
-                        "keyint_sec": 2,
-                        "preset": "quality",
-                        "profile": "main10"
-                    }))
-                    .expect("valid json"),
-                }
-            }
+                ("h265_texture_amf", "AMD HW H.265 (HEVC)")
+            };
+            (
+                id,
+                name,
+                json!({"preset":"quality", "profile":if av1 {"main"} else {"main10"}, "pre_analysis":false}),
+            )
         }
         GpuVendor::Nvidia => {
-            let supports_av1 = [
+            let av1 = has(&[
                 "RTX 50", "RTX 40", "5090", "5080", "5070", "5060", "4090", "4080", "4070", "4060",
                 "4050",
-            ]
-            .iter()
-            .any(|needle| upper.contains(needle));
-
-            if supports_av1 {
-                RecommendedEncoder {
-                    obs_encoder_id: "jim_av1_nvenc",
-                    display_name: "NVIDIA NVENC AV1",
-                    record_encoder_json: serde_json::to_string_pretty(&json!({
-                        "rate_control": "VBR",
-                        "bitrate": bitrate,
-                        "max_bitrate": max_bitrate,
-                        "keyint_sec": 2,
-                        "preset2": "p5",
-                        "lookahead": false,
-                        "psycho_aq": true
-                    }))
-                    .expect("valid json"),
-                }
+            ]);
+            let (id, name) = if av1 {
+                ("obs_nvenc_av1_tex", "NVIDIA NVENC AV1")
             } else {
-                RecommendedEncoder {
-                    obs_encoder_id: "jim_hevc_nvenc",
-                    display_name: "NVIDIA NVENC HEVC",
-                    record_encoder_json: serde_json::to_string_pretty(&json!({
-                        "rate_control": "VBR",
-                        "bitrate": bitrate,
-                        "max_bitrate": max_bitrate,
-                        "keyint_sec": 2,
-                        "preset2": "p5",
-                        "profile": "main10",
-                        "lookahead": false,
-                        "psycho_aq": true
-                    }))
-                    .expect("valid json"),
-                }
-            }
+                ("obs_nvenc_hevc_tex", "NVIDIA NVENC HEVC")
+            };
+            (
+                id,
+                name,
+                json!({"preset":"p5","lookahead":false,"adaptive_quantization":true}),
+            )
         }
-        GpuVendor::Intel => {
-            let supports_av1 = upper.contains("ARC");
-            if supports_av1 {
-                RecommendedEncoder {
-                    obs_encoder_id: "obs_qsv11_av1",
-                    display_name: "Intel QuickSync AV1",
-                    record_encoder_json: serde_json::to_string_pretty(&json!({
-                        "rate_control": "VBR",
-                        "bitrate": bitrate,
-                        "max_bitrate": max_bitrate,
-                        "keyint_sec": 2,
-                        "target_usage": "TU3"
-                    }))
-                    .expect("valid json"),
-                }
-            } else {
-                RecommendedEncoder {
-                    obs_encoder_id: "obs_qsv11_hevc",
-                    display_name: "Intel QuickSync HEVC",
-                    record_encoder_json: serde_json::to_string_pretty(&json!({
-                        "rate_control": "VBR",
-                        "bitrate": bitrate,
-                        "max_bitrate": max_bitrate,
-                        "keyint_sec": 2,
-                        "profile": "main10",
-                        "target_usage": "TU3"
-                    }))
-                    .expect("valid json"),
-                }
-            }
-        }
-        GpuVendor::Unknown => RecommendedEncoder {
-            obs_encoder_id: "obs_x264",
-            display_name: "Software x264 (Fallback)",
-            record_encoder_json: serde_json::to_string_pretty(&json!({
-                "rate_control": "VBR",
-                "bitrate": bitrate,
-                "keyint_sec": 2,
-                "preset": "veryfast"
-            }))
-            .expect("valid json"),
-        },
+        GpuVendor::Intel if upper.contains("ARC") => (
+            "obs_qsv11_av1",
+            "Intel QuickSync AV1",
+            json!({"target_usage":"TU3"}),
+        ),
+        GpuVendor::Intel => (
+            "obs_qsv11_hevc",
+            "Intel QuickSync HEVC",
+            json!({"target_usage":"TU3","profile":"main10"}),
+        ),
+        GpuVendor::Unknown => (
+            "obs_x264",
+            "Software x264 (Fallback)",
+            json!({"preset":"veryfast"}),
+        ),
+    };
+    settings["keyint_sec"] = json!(2);
+    set_quality(&mut settings, id, cqp, preset).expect("known encoder");
+    RecommendedEncoder {
+        obs_encoder_id: id,
+        display_name: name,
+        record_encoder_json: serde_json::to_string_pretty(&settings).expect("valid json"),
     }
 }
 
-/// Apply video settings on launch, including older Flare AMD AV1 profiles.
-pub fn sync_flare_profile_video_bitrate(profile_name: &str, bitrate_kbps: u32) -> Result<bool> {
-    let obs_dir = obs_config_dir()?;
-    let enc_path = obs_dir
-        .join("basic")
-        .join("profiles")
-        .join(profile_name)
-        .join("recordEncoder.json");
-    let amd_av1 = profile_name == "FlareCapture"
-        && fs::read_to_string(enc_path.with_file_name("basic.ini"))
-            .is_ok_and(|ini| uses_amd_av1(&ini));
-    update_encoder_file(&enc_path, bitrate_kbps, amd_av1)
+pub(crate) fn quality_mode(id: &str) -> &'static str {
+    if id == "obs_x264" { "CRF" } else { "CQP" }
 }
 
-fn uses_amd_av1(ini: &str) -> bool {
+fn set_quality(settings: &mut Value, id: &str, cqp: u32, preset: Option<AmdPreset>) -> Result<()> {
+    let map = settings
+        .as_object_mut()
+        .context("Invalid OBS recording encoder settings")?;
+    let q = json!(clamp_video_cqp(cqp));
+    match id {
+        "obs_x264" => {
+            map.insert("crf".into(), q);
+        }
+        "obs_qsv11" | "obs_qsv11_v2" | "obs_qsv11_av1" | "obs_qsv11_hevc" => {
+            // Older Quick Sync encoders read separate I/P/B values.
+            for key in ["cqp", "qpi", "qpp", "qpb"] {
+                map.insert(key.into(), q.clone());
+            }
+        }
+        "av1_texture_amf" | "h265_texture_amf" | "h264_texture_amf" | "jim_av1_nvenc"
+        | "jim_hevc_nvenc" | "jim_nvenc" | "obs_nvenc_av1_tex" | "obs_nvenc_hevc_tex"
+        | "obs_nvenc_h264_tex" => {
+            map.insert("cqp".into(), q);
+            if id == "av1_texture_amf" {
+                map.entry("bf").or_insert(json!(2));
+            }
+        }
+        _ => {
+            bail!("Unsupported OBS recording encoder {id}. Run Set up OBS to restore FlareCapture.")
+        }
+    }
+    if id.ends_with("_texture_amf") {
+        map.entry("keyint_sec").or_insert(json!(2));
+        map.insert("pre_analysis".into(), json!(false));
+        if let Some(preset) = preset {
+            map.insert("preset".into(), json!(preset));
+        }
+    }
+    map.insert("rate_control".into(), json!(quality_mode(id)));
+    map.remove("bitrate");
+    map.remove("max_bitrate");
+    Ok(())
+}
+
+fn recording_encoder(ini: &str) -> Option<&str> {
     let mut advanced = false;
     for line in ini.lines().map(str::trim) {
         if line.starts_with('[') {
             advanced = line == "[AdvOut]";
         } else if advanced && let Some(("RecEncoder", value)) = line.split_once('=') {
-            return value.trim() == "av1_texture_amf";
+            return Some(value.trim());
         }
     }
-    false
+    None
 }
 
-/// Only change rate control fields. Preserve the configured encoder's other options.
-pub(super) fn sync_encoder_file(enc_path: &Path, bitrate_kbps: u32) -> Result<bool> {
-    update_encoder_file(enc_path, bitrate_kbps, false)
-}
-
-fn update_encoder_file(enc_path: &Path, bitrate_kbps: u32, amd_av1: bool) -> Result<bool> {
+pub(super) fn sync_encoder_file(
+    enc_path: &Path,
+    id: &str,
+    cqp: u32,
+    preset: Option<AmdPreset>,
+    live: bool,
+) -> Result<bool> {
     let raw = fs::read_to_string(enc_path)
         .with_context(|| format!("failed to read {}", enc_path.display()))?;
-    let mut settings: serde_json::Map<String, Value> =
+    let mut settings: Value =
         serde_json::from_str(&raw).context("Invalid OBS recording encoder settings")?;
-    let bitrate = bitrate_kbps.clamp(1000, 100_000);
-    let peak = peak_video_kbps(bitrate);
-    // OBS checks B-frame support at encoder creation. Preserve explicit user choices.
-    let add_b_frames = amd_av1 && !settings.contains_key("bf");
-    if !add_b_frames
-        && settings.get("rate_control") == Some(&json!("VBR"))
-        && settings.get("bitrate") == Some(&json!(bitrate))
-        && settings.get("max_bitrate") == Some(&json!(peak))
-    {
+    // AdvancedOutput caches usesBitrate at construction. A running VBR output
+    // would ignore RecRBSize even after reloading CQP on a replay restart.
+    if live && settings["rate_control"] != quality_mode(id) {
+        bail!(
+            "Close OBS and relaunch Flare once to enable quality mode and the replay memory limit."
+        );
+    }
+    let original = settings.clone();
+    set_quality(&mut settings, id, cqp, preset)?;
+    if settings == original {
         return Ok(false);
     }
+    replace_encoder_file(enc_path, &serde_json::to_vec_pretty(&settings)?)?;
+    info!(encoder = id, cqp, "Synced FlareCapture encoder quality");
+    Ok(true)
+}
 
-    if add_b_frames {
-        settings.insert("bf".into(), json!(2));
-    }
-    settings.insert("rate_control".into(), json!("VBR"));
-    settings.insert("bitrate".into(), json!(bitrate));
-    settings.insert("max_bitrate".into(), json!(peak));
+pub(super) fn replace_encoder_file(enc_path: &Path, contents: &[u8]) -> Result<()> {
     let tmp = enc_path.with_extension("json.flare-tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)?;
+    fs::write(&tmp, contents)?;
     if let Err(err) = fs::rename(&tmp, enc_path) {
         let _ = fs::remove_file(tmp);
         return Err(err).with_context(|| format!("failed to update {}", enc_path.display()));
     }
-    info!(
-        path = %enc_path.display(),
-        bitrate_kbps = bitrate,
-        "Synced isolated FlareCapture video encoder target bitrate"
-    );
-    Ok(true)
+    Ok(())
 }
 
-pub fn render_basic_ini(plan: &SetupPlan) -> String {
+fn render_basic_ini(plan: &SetupPlan) -> String {
     // OBS stores forward slashes in RecFilePath inside basic.ini
     let staging_path = plan.staging_dir.to_string_lossy().replace('\\', "/");
-    let fps = plan.hardware.display_hz.clamp(30, 60);
+    let fps = validated_fps(plan.video_fps);
 
     format!(
         "[General]\r\n\
@@ -999,11 +635,11 @@ pub fn render_basic_ini(plan: &SetupPlan) -> String {
         encoder = plan.hardware.encoder.obs_encoder_id,
         rb_sec = clamp_replay_buffer_seconds(plan.replay_buffer_seconds),
         rb_ram_mb =
-            recommended_replay_buffer_ram_mb(plan.replay_buffer_seconds, plan.video_bitrate_kbps),
+            recommended_replay_buffer_ram_mb(plan.replay_buffer_seconds, plan.video_cqp, fps),
     )
 }
 
-pub fn render_scene_collection_json(collection_name: &str, monitor_id: Option<&str>) -> String {
+fn render_scene_collection_json(collection_name: &str, monitor_id: Option<&str>) -> String {
     let mut monitor_settings = serde_json::Map::new();
     monitor_settings.insert("method".to_string(), json!(2));
     monitor_settings.insert("monitor".to_string(), json!(0));
@@ -1064,7 +700,7 @@ pub fn render_scene_collection_json(collection_name: &str, monitor_id: Option<&s
 
 /// Preserves user's existing enabled `obs-websocket` settings, or enables local WebSocket v5 safely.
 /// Returns `(json_body, port, optional_password, file_changed)`.
-pub fn merge_websocket_config(
+fn merge_websocket_config(
     existing_raw: Option<&str>,
     generated_password: &str,
 ) -> (String, u16, Option<String>, bool) {
@@ -1231,7 +867,7 @@ pub fn is_obs_running() -> bool {
     }
 }
 
-fn generate_ws_password() -> Result<String> {
+pub(super) fn generate_ws_password() -> Result<String> {
     const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     let mut raw = [0u8; 24];
     unsafe {
@@ -1250,110 +886,86 @@ mod tests {
     use super::*;
 
     #[test]
-    fn patch_basic_ini_toggles_hdr_and_sdr_preserving_other_keys() {
-        let sample = "[General]\r\nName=FlareCapture\r\n\r\n[Video]\r\nBaseCX=2560\r\nColorFormat=P010\r\nColorSpace=2100PQ\r\nColorRange=Partial\r\n\r\n[AdvOut]\r\nRecRB=true\r\n";
-        let (sdr, changed_to_sdr) = patch_basic_ini_color_mode(sample, false);
-        assert!(changed_to_sdr);
-        assert!(sdr.contains("ColorFormat=NV12\r\nColorSpace=709\r\n"));
-        assert!(sdr.contains("BaseCX=2560\r\n"));
-        assert!(sdr.contains("RecRB=true\r\n"));
-
-        let (_, changed_again) = patch_basic_ini_color_mode(&sdr, false);
-        assert!(!changed_again);
-
-        let (hdr, changed_to_hdr) = patch_basic_ini_color_mode(&sdr, true);
-        assert!(changed_to_hdr);
-        assert_eq!(hdr, sample);
+    fn amf_tuning_is_isolated_and_preserves_custom_b_frames() {
+        let mut amd = json!({"preset":"speed","bf":0,"pre_analysis":true});
+        set_quality(&mut amd, "av1_texture_amf", 16, None).unwrap();
+        assert_eq!(amd["preset"], "speed");
+        set_quality(&mut amd, "av1_texture_amf", 16, Some(AmdPreset::Balanced)).unwrap();
+        assert_eq!(amd["preset"], "balanced");
+        assert_eq!(amd["bf"], 0);
+        assert_eq!(amd["pre_analysis"], false);
+        let mut nv = json!({"preset":"p5"});
+        set_quality(&mut nv, "obs_nvenc_av1_tex", 16, Some(AmdPreset::Balanced)).unwrap();
+        assert_eq!(nv["preset"], "p5");
+        assert!(nv.get("pre_analysis").is_none());
     }
 
     #[test]
-    fn patch_basic_ini_updates_replay_duration_and_ram_cap() {
-        let sample = "[General]\r\nName=FlareCapture\r\n\r\n[AdvOut]\r\nRecRB=true\r\nRecRBTime=30\r\nRecRBSize=1024\r\nRecRBPrefix=Replay\r\n";
-        let (updated, changed) = patch_basic_ini_replay_buffer(sample, 900, 7680);
-        assert!(changed);
-        assert!(updated.contains("RecRBTime=900\r\nRecRBSize=7680\r\n"));
-        assert!(updated.contains("RecRBPrefix=Replay\r\n"));
-
-        let (_, changed_again) = patch_basic_ini_replay_buffer(&updated, 900, 7680);
-        assert!(!changed_again);
-    }
-
-    #[test]
-    fn live_preset_changes_only_bitrate_fields_and_rejects_invalid_json() {
-        let path = PathBuf::from(format!("target/test-encoder-{}.json", std::process::id()));
-        fs::write(
-            &path,
-            r#"{"rate_control":"VBR","bitrate":9808,"preset":"quality","custom":{"value":7}}"#,
-        )
-        .unwrap();
-        assert!(sync_encoder_file(&path, 39808).unwrap());
-        let updated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(updated["bitrate"], 39808);
-        assert_eq!(updated["max_bitrate"], 59712);
-        assert_eq!(updated["preset"], "quality");
-        assert_eq!(updated["custom"]["value"], 7);
-        assert!(!sync_encoder_file(&path, 39808).unwrap());
-        fs::write(&path, "invalid").unwrap();
-        assert!(sync_encoder_file(&path, 9808).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid");
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn existing_amd_av1_profile_gains_b_frames_without_changing_size() {
-        assert!(uses_amd_av1(
-            "[AdvOut]\nRecEncoder=av1_texture_amf\n[SimpleOutput]\nRecEncoder=x264"
-        ));
-        assert!(!uses_amd_av1(
-            "[AdvOut]\nRecEncoder=h265_texture_amf\n[SimpleOutput]\nRecEncoder=av1_texture_amf"
-        ));
+    fn migrate_encoder_before_launch_and_preserve_custom_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recordEncoder.json");
-        fs::write(
-            &path,
-            r#"{"rate_control":"VBR","bitrate":9808,"max_bitrate":14712}"#,
+        let raw = r#"{"rate_control":"VBR","bitrate":9808,"max_bitrate":14712,"preset":"quality","custom":{"value":7}}"#;
+        fs::write(&path, raw).unwrap();
+        let id = recording_encoder(
+            "[AdvOut]\nRecEncoder=av1_texture_amf\n[SimpleOutput]\nRecEncoder=x264",
         )
         .unwrap();
-        assert!(!update_encoder_file(&path, 9808, false).unwrap());
-        assert!(update_encoder_file(&path, 9808, true).unwrap());
+        assert!(sync_encoder_file(&path, id, 16, None, true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        assert!(sync_encoder_file(&path, id, 16, None, false).unwrap());
+        assert!(!sync_encoder_file(&path, id, 16, None, true).unwrap());
+        assert!(sync_encoder_file(&path, id, 19, None, true).unwrap());
         let updated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(updated["bf"], 2);
-        assert_eq!(updated["bitrate"], 9808);
-        assert_eq!(updated["max_bitrate"], 14712);
-        fs::write(&path, r#"{"bf":0}"#).unwrap();
-        update_encoder_file(&path, 9808, true).unwrap();
-        let custom: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(custom["bf"], 0);
-    }
-
-    #[test]
-    fn picks_amd_av1_for_rx_9060_xt() {
-        for (mb, target, peak) in [(75, 9808, 14712), (150, 19808, 29712), (300, 39808, 59712)] {
-            let enc = choose_encoder(
-                GpuVendor::Amd,
-                "AMD Radeon RX 9060 XT",
-                crate::config::video_kbps_for_target(mb),
-            );
-            assert_eq!(enc.obs_encoder_id, "av1_texture_amf");
-            let json: Value = serde_json::from_str(&enc.record_encoder_json).unwrap();
-            assert_eq!(json["rate_control"], "VBR");
-            assert_eq!(json["bitrate"], target);
-            assert_eq!(json["max_bitrate"], peak);
-            assert_eq!(json["preset"], "quality");
-            assert_eq!(json["bf"], 2);
+        assert_eq!(
+            updated,
+            json!({"rate_control":"CQP","cqp":19,"bf":2,"keyint_sec":2,"pre_analysis":false,"preset":"quality","custom":{"value":7}})
+        );
+        for invalid in ["invalid", "[]", "null"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(sync_encoder_file(&path, id, 18, None, false).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
         }
+        let mut custom = json!({"bf":0});
+        set_quality(&mut custom, id, 16, None).unwrap();
+        assert_eq!(custom["bf"], 0);
+        assert!(set_quality(&mut custom, "unknown", 16, None).is_err());
     }
 
     #[test]
-    fn picks_nvidia_av1_for_rtx_4080_and_hevc_for_rtx_3080() {
-        assert_eq!(
-            choose_encoder(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4080", 6500).obs_encoder_id,
-            "jim_av1_nvenc"
-        );
-        assert_eq!(
-            choose_encoder(GpuVendor::Nvidia, "NVIDIA GeForce RTX 3080", 6500).obs_encoder_id,
-            "jim_hevc_nvenc"
-        );
+    fn sets_quality_for_all_supported_encoders() {
+        for (vendor, gpu, id) in [
+            (GpuVendor::Amd, "AMD Radeon RX 9060 XT", "av1_texture_amf"),
+            (GpuVendor::Amd, "RX 6800", "h265_texture_amf"),
+            (GpuVendor::Nvidia, "RTX 4080", "obs_nvenc_av1_tex"),
+            (GpuVendor::Nvidia, "RTX 3080", "obs_nvenc_hevc_tex"),
+            (GpuVendor::Intel, "Arc", "obs_qsv11_av1"),
+            (GpuVendor::Intel, "Xe", "obs_qsv11_hevc"),
+            (GpuVendor::Unknown, "", "obs_x264"),
+        ] {
+            for (_, q) in crate::config::VIDEO_PRESETS {
+                let enc = choose_encoder(vendor, gpu, q, None);
+                assert_eq!(enc.obs_encoder_id, id);
+                let settings: Value = serde_json::from_str(&enc.record_encoder_json).unwrap();
+                assert!(settings.get("bitrate").is_none() && settings.get("max_bitrate").is_none());
+                if id == "obs_x264" {
+                    assert_eq!(settings["rate_control"], "CRF");
+                    assert_eq!(settings["crf"], q);
+                } else {
+                    assert_eq!(settings["rate_control"], "CQP");
+                    assert_eq!(settings["cqp"], q);
+                }
+                if id == "av1_texture_amf" {
+                    assert_eq!(settings["preset"], "quality");
+                    assert_eq!(settings["pre_analysis"], false);
+                    assert_eq!(settings["bf"], 2);
+                }
+                if vendor == GpuVendor::Intel {
+                    for k in ["qpi", "qpp", "qpb"] {
+                        assert_eq!(settings[k], q);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1393,8 +1005,7 @@ mod tests {
         let plan = SetupPlan {
             hardware: DetectedHardware {
                 gpu_name: "AMD Radeon RX 9060 XT".to_string(),
-                gpu_vendor: GpuVendor::Amd,
-                encoder: choose_encoder(GpuVendor::Amd, "AMD Radeon RX 9060 XT", 19808),
+                encoder: choose_encoder(GpuVendor::Amd, "AMD Radeon RX 9060 XT", 16, None),
                 display_width: 2560,
                 display_height: 1440,
                 display_hz: 180,
@@ -1407,7 +1018,8 @@ mod tests {
             output_dir: PathBuf::from("captures"),
             staging_dir: PathBuf::from("captures/_staging"),
             replay_buffer_seconds: 30,
-            video_bitrate_kbps: 19808,
+            video_cqp: 16,
+            video_fps: 60,
             ws_existing_enabled: true,
             ws_port: 4455,
             obs_currently_running: false,
@@ -1416,12 +1028,15 @@ mod tests {
         };
         let ini = render_basic_ini(&plan);
         assert!(ini.contains("Track1Bitrate=192\r\n"));
-        assert!(ini.contains("RecRBSize=192\r\n"));
+        assert!(ini.contains(&format!(
+            "RecRBSize={}\r\n",
+            recommended_replay_buffer_ram_mb(30, 16, 60)
+        )));
         assert!(ini.contains("OutputCX=2560\r\nOutputCY=1440\r\n"));
         assert!(
             setup_summary(&plan)
                 .iter()
-                .any(|(_, value)| value.contains("150 MB/min"))
+                .any(|(_, value)| value.contains("CQP 16"))
         );
         assert!(ini.contains("FPSType=1\r\n"));
         assert!(ini.contains("FPSCommon=60\r\n"));

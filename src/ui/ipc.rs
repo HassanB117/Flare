@@ -46,6 +46,7 @@ pub struct DashboardSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostToUiMessage {
     Snapshot(Box<DashboardSnapshot>),
+    Health(Option<Box<crate::backend::obs::CaptureHealth>>),
     Focus,
     Shutdown,
 }
@@ -53,6 +54,7 @@ pub enum HostToUiMessage {
 /// Triggerable actions sent from dashboard child -> tray host over `stdout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SimpleDashboardAction {
+    RefreshHealth,
     SaveReplay,
     ToggleRecording,
     TakeScreenshot,
@@ -183,6 +185,10 @@ impl DashboardProcessHandle {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && !self.tx.is_closed()
+    }
+
+    pub fn sender(&self) -> mpsc::UnboundedSender<HostToUiMessage> {
+        self.tx.clone()
     }
 
     pub fn send(&self, msg: HostToUiMessage) -> bool {
